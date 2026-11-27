@@ -173,6 +173,16 @@ namespace
 			{
 				return O{{"invite_link", "https://t.me/+test"}};
 			}
+			if (m == "editMessageReplyMarkup")
+			{
+				auto chat = n(args, "chat_id"), mid = n(args, "message_id");
+				if (!messages[chat].contains(mid))
+				{
+					throw ApiError(std::string(m), 400, 400, 0);
+				}
+				messages[chat][mid].as_object()["reply_markup"] = args.at("reply_markup");
+				return messages[chat][mid];
+			}
 			if (m == "sendMessage" || m == "editMessageText")
 			{
 				auto chat = n(args, "chat_id");
@@ -1064,6 +1074,8 @@ int main()
 			 CHECK(!x.s.eligible(50));
 			 x.cb(40, "confirm:" + std::to_string(rid));
 			 CHECK(x.s.eligible(50));
+			 // Кандидат уже состоит в группе: ссылку на повторное вступление не предлагаем.
+			 CHECK(!exists(x.api.find_button(50, "Войти в группу")));
 			 CHECK(text(x.s.rec(rid), "category") == "other");
 		 });
 	// Владелец не видит ссылку на себя; другим она доступна. Имя до согласия не сохраняется.
@@ -1142,17 +1154,22 @@ int main()
 			 x.press(10, "Администрирование");
 			 x.press(10, "Ручная верификация");
 			 x.msg(10, "40");
+			 auto after_target = n(x.api.last_message(10), "message_id");
+			 CHECK(after_target != mid);
+			 CHECK(arr(get(get(x.api.messages[10].at(mid), "reply_markup"), "inline_keyboard")).empty());
 			 x.press(10, "Дом 1");
-			 CHECK(n(x.api.last_message(10), "message_id") == mid);
+			 CHECK(n(x.api.last_message(10), "message_id") == after_target);
 			 x.msg(10, "не квартира");
 			 CHECK(n(x.api.last_message(10), "message_id") != mid);
 			 CHECK(text(x.s.flow(10), "step") == "manual_apartment");
 			 x.msg(10, "137");
-			 CHECK(n(x.api.last_message(10), "message_id") == mid);
+			 auto after_apartment = n(x.api.last_message(10), "message_id");
+			 CHECK(after_apartment != after_target);
+			 CHECK(arr(get(get(x.api.messages[10].at(after_target), "reply_markup"), "inline_keyboard")).empty());
 			 x.press(10, "ЕГРН предъявлена лично");
 			 x.press(10, "Подтверждаю собственника");
-			 CHECK(n(x.api.last_message(10), "message_id") == mid);
-			 CHECK(x.api.count("sendMessage", 10) == 2); // Экран и отдельная ошибка ввода.
+			 CHECK(n(x.api.last_message(10), "message_id") == after_apartment);
+			 CHECK(x.api.count("sendMessage", 10) == 4);
 			 CHECK(x.s.eligible(40));
 		 });
 	// Удалённый экран, отказ редактирования и перезапуск не уничтожают сохранённый черновик.
@@ -1211,7 +1228,7 @@ int main()
 			 CHECK(notice_id != mid);
 			 CHECK(text(notice, "text").starts_with("Новая заявка:"));
 			 x.msg(10, "101");
-			 CHECK(n(x.api.last_message(10), "message_id") == mid);
+			 CHECK(n(x.api.last_message(10), "message_id") != mid);
 			 CHECK(x.api.messages[10].at(notice_id) == notice);
 		 });
 	// Ссылка остаётся в исходном сообщении; отзыв блокирует её использование и освобождает место.
@@ -1303,8 +1320,110 @@ int main()
 			 x.press(40, "Просмотреть кандидата");
 			 x.press(40, "Подтвердить кандидата");
 			 CHECK(x.s.eligible(60));
-			 CHECK(x.api.last_button(60, "Войти в группу") == "join");
+			 CHECK(text(x.api.find_button(60, "Войти в группу"), "url") == "https://t.me/+test");
 		 });
+	// Ошибочный параметр /start не маскируется под обычное меню или отказ в правах.
+	test("invalid_start_parameter_is_explained",
+		 []
+		 {
+			 Scenario x;
+			 x.msg(60, "/start r_123");
+			 CHECK(text(x.api.last_message(60), "text").find("Неверный формат") != std::string::npos);
+			 x.msg(60, "/start=r_123");
+			 CHECK(text(x.api.last_message(60), "text").find("Неверный формат") != std::string::npos);
+			 x.msg(60, "/start");
+			 CHECK(!exists(get(x.s.user(60), "consent_at")));
+		 });
+	// После согласия кандидата собственник отклоняет личность, а не анонимную ссылку.
+	test("candidate_rejection_has_accurate_label_and_frees_slot",
+		 []
+		 {
+			 Scenario x;
+			 x.verify(40);
+			 x.msg(50, "/start");
+			 x.press(50, "Согласен, продолжить");
+			 auto [rid, token] = x.s.new_invite(40, "relative");
+			 x.msg(50, "/start r_" + token);
+			 x.press(50, "Подтверждаю категорию");
+			 x.cb(40, "rec:" + std::to_string(rid));
+			 CHECK(x.api.last_button(40, "Отклонить кандидата") == "revokeask:" + std::to_string(rid));
+			 x.press(40, "Отклонить кандидата");
+			 x.press(40, "Отклонить");
+			 CHECK(text(x.s.rec(rid), "status") == "revoked");
+			 CHECK(x.s.occupied(40) == 0);
+			 CHECK(!x.s.eligible(50));
+		 });
+	// Отсутствие ссылки не обрывает сценарий: повторное нажатие читает актуальное значение.
+	test("join_retry_after_link_creation_without_restart",
+		 []
+		 {
+			 Scenario x;
+			 x.verify(60);
+			 x.msg(60, "/start");
+			 x.s.set("join_link", "");
+			 x.cb(60, "join");
+			 CHECK(x.api.last_button(60, "Попробовать снова") == "join");
+			 x.press(60, "Попробовать снова");
+			 CHECK(x.api.last_button(60, "Попробовать снова") == "join");
+			 x.msg(10, "/link");
+			 x.press(60, "Попробовать снова");
+			 CHECK(text(x.api.find_button(60, "Войти в группу"), "url") == "https://t.me/+test");
+			 x.s.revoke_owner(10, 60);
+			 x.cb(60, "join");
+			 CHECK(!exists(x.api.find_button(60, "Войти в группу")));
+		 });
+	// Ссылка не обходит снятие управляемой блокировки: для такого участника оставляем проверку доступа.
+	test("managed_ban_keeps_join_access_callback",
+		 []
+		 {
+			 Scenario x;
+			 x.verify(40);
+			 x.msg(50, "/start");
+			 x.press(50, "Согласен, продолжить");
+			 auto [rid, token] = x.s.new_invite(40, "tenant");
+			 x.msg(50, "/start r_" + token);
+			 x.press(50, "Подтверждаю категорию");
+			 x.api.members[50] = "kicked";
+			 x.s.execute("UPDATE users SET managed_ban=1,present=0,status='kicked' WHERE id=50");
+			 x.cb(40, "confirm:" + std::to_string(rid));
+			 CHECK(x.api.last_button(50, "Войти в группу") == "join");
+			 x.press(50, "Войти в группу");
+			 CHECK(x.api.called("unbanChatMember", 50));
+			 CHECK(text(x.api.find_button(50, "Войти в группу"), "url") == "https://t.me/+test");
+		 });
+	// При сетевом отказе проверки повторного события заявка остаётся в очереди на повторную обработку.
+	test("uncertain_duplicate_join_keeps_pending_for_retry",
+		 []
+		 {
+			 Scenario x;
+			 x.s.verify(10, 60, "1", "15", "personal");
+			 x.s.membership(60, true, "member");
+			 x.api.members[60] = "left";
+			 x.api.fail = "getChatMember";
+			 x.join(60);
+			 CHECK(b(x.s.user(60), "join_pending"));
+			 x.api.fail.clear();
+			 x.t += 60;
+			 x.bot.tick();
+			 CHECK(x.api.called("approveChatJoinRequest", 60));
+			 CHECK(!b(x.s.user(60), "join_pending"));
+		 });
+	// Повторное событие не приводит к повторному одобрению, если членство подтверждено в Telegram.
+	test("duplicate_join_update_does_not_reapprove_member",
+		 []
+		 {
+			 Scenario x;
+			 x.s.verify(10, 60, "1", "15", "personal");
+			 x.join(60);
+			 auto count = x.api.count("approveChatJoinRequest", -100123);
+			 x.join(60);
+			 CHECK(x.api.count("approveChatJoinRequest", -100123) == count);
+			 CHECK(x.api.count("sendMessage", -100123) == 0);
+			 x.event(60, "left");
+			 x.join(60);
+			 CHECK(x.api.count("approveChatJoinRequest", -100123) == count + 1);
+		 });
+
 	// Сбой отображения уже выполненного действия не должен повторно занять место рекомендации.
 	test("edit_transport_failure_does_not_repeat_action",
 		 []

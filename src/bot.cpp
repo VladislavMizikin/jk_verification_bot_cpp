@@ -169,6 +169,7 @@ namespace jk
 		// Членство проверяем только при наличии кнопки входа; при сбое оставляем проверку доступа.
 		A keyboard;
 		bool membership_checked = false, in_group = false;
+		auto join_url = s_.setting("join_link");
 		for (const auto &r: rows)
 		{
 			A buttons;
@@ -178,7 +179,8 @@ namespace jk
 				{
 					continue;
 				}
-				if (uid > 0 && text(btn, "callback_data") == "join")
+				if (uid > 0 && (text(btn, "callback_data") == "join" ||
+								(!join_url.empty() && text(btn, "url") == join_url)))
 				{
 					if (!membership_checked)
 					{
@@ -249,6 +251,22 @@ namespace jk
 		}
 		if (uid == screen_.user)
 		{
+			if (screen_.previous_prompt > 0 && delivered > 0 && screen_.previous_prompt != delivered)
+			{
+				try
+				{
+					// Кнопки завершённого текстового шага убираем, не меняя порядок сообщений.
+					api_.call("editMessageReplyMarkup",
+							  {{"chat_id", uid},
+							   {"message_id", screen_.previous_prompt},
+							   {"reply_markup", O{{"inline_keyboard", A{}}}}});
+				}
+				catch (const ApiError &e)
+				{
+					// После успешной отправки следующего шага ошибка оформления не повторяет действие.
+					std::cerr << "Не удалось убрать кнопки старого экрана: " << e.what() << '\n';
+				}
+			}
 			if (text(s_.flow(uid), "step").empty())
 			{
 				prompts_.erase(uid);
@@ -603,6 +621,7 @@ namespace jk
 		if (status == "open" || status == "claimed" || status == "active")
 		{
 			rows.push_back(row(button(uid == candidate ? "Отказаться" :
+									  (status == "claimed" && b(r, "accepted")) ? "Отклонить кандидата" :
 									  status == "active" ? "Отозвать рекомендацию" : "Отозвать приглашение",
 									  "revokeask:" + idstr(rid))));
 		}
@@ -1443,8 +1462,24 @@ namespace jk
 		{
 			require_size(a, 2);
 			auto rid = uid_value(a[1]), candidate = s_.confirm(uid, rid);
-			notify(candidate, "Рекомендация подтверждена.",
-				   {row(button("Войти в группу", "join")), row(button("Главное меню", "menu"))});
+			auto url = s_.setting("join_link");
+			auto state = s_.user(candidate);
+			A rows;
+			if (url.empty())
+			{
+				rows.push_back(row(button("Попробовать снова", "join")));
+			}
+			else if (b(state, "managed_ban") || text(state, "status") == "kicked")
+			{
+				// Ранее исключённому участнику нужен штатный путь проверки и снятия только своей блокировки.
+				rows.push_back(row(button("Войти в группу", "join")));
+			}
+			else
+			{
+				rows.push_back(row(link("Войти в группу", url)));
+			}
+			rows.push_back(row(button("Главное меню", "menu")));
+			notify(candidate, "Рекомендация подтверждена.", rows);
 			show_rec(uid, rid);
 			return;
 		}
@@ -1479,13 +1514,16 @@ namespace jk
 				throw RuleError("Рекомендация уже не действует.");
 			}
 			bool sponsor = uid == n(r, "sponsor");
-			auto action = sponsor ? (invitation ? "Отозвать приглашение №" : "Отозвать рекомендацию №")
-								  : (invitation ? "Отказаться от приглашения №" : "Отказаться от рекомендации №");
+			const bool reject_candidate = sponsor && status == "claimed" && b(r, "accepted");
+			auto action = reject_candidate ? "Отклонить кандидата №"
+									   : sponsor ? (invitation ? "Отозвать приглашение №" : "Отозвать рекомендацию №")
+												 : (invitation ? "Отказаться от приглашения №" : "Отказаться от рекомендации №");
 			send(uid,
 				 action + idstr(rid) +
-				 (invitation ? "? Ссылка перестанет действовать, место для рекомендации освободится."
-							 : "? При отсутствии другого основания участник утратит доступ."),
-				 {row(button(sponsor ? "Отозвать" : "Отказаться",
+				 (reject_candidate ? "? Кандидат не получит доступ, место для рекомендации освободится."
+								   : invitation ? "? Ссылка перестанет действовать, место для рекомендации освободится."
+												: "? При отсутствии другого основания участник утратит доступ."),
+				 {row(button(reject_candidate ? "Отклонить" : sponsor ? "Отозвать" : "Отказаться",
 							 "revoke:" + idstr(rid) + (invitation ? ":invite" : ":active"))),
 				  row(button("Отмена", "rec:" + idstr(rid)))});
 			return;
@@ -1511,9 +1549,11 @@ namespace jk
 			auto other = uid == candidate ? n(r, "sponsor") : candidate;
 			if (other)
 			{
-				notify(other, "Рекомендация №" + idstr(rid) + " отозвана.");
+				notify(other, uid == n(r, "sponsor") && status == "claimed" && b(r, "accepted")
+							  ? "Собственник отклонил вашу кандидатуру."
+							  : "Рекомендация №" + idstr(rid) + " отозвана.");
 			}
-			send(uid, status == "active" ? "Рекомендация отозвана." : "Приглашение отозвано.",
+			send(uid, (uid == n(r, "sponsor") && status == "claimed" && b(r, "accepted")) ? "Кандидат отклонён." : status == "active" ? "Рекомендация отозвана." : "Приглашение отозвано.",
 				 {row(button(uid == n(r, "sponsor") ? "Мои рекомендации" : "Мои основания для доступа",
 							 uid == n(r, "sponsor") ? "myrecs" : "incoming")),
 				  row(button("Главное меню", "menu"))});
@@ -1765,10 +1805,19 @@ namespace jk
 						claim(uid, hash);
 					}
 				}
-				else
+				else if (args.size() == 1)
 				{
 					menu(uid);
 				}
+				else
+				{
+					send(uid, "Неверный формат ссылки приглашения. Попросите собственника прислать её заново.", back());
+				}
+				return;
+			}
+			if (args[0].starts_with("/start"))
+			{
+				send(uid, "Неверный формат команды /start. Откройте исходную ссылку приглашения.", back());
 				return;
 			}
 			if (!exists(get(s_.user(uid), "consent_at")))
@@ -1917,6 +1966,27 @@ namespace jk
 			return;
 		}
 		auto uid = s_.observe(get(event, "from"));
+		if (b(s_.user(uid), "present"))
+		{
+			try
+			{
+				if (present(live(uid)))
+				{
+					// Повторное событие об уже вступившем участнике не требует второго одобрения.
+					return;
+				}
+			}
+			catch (const ApiError &e)
+			{
+				// При временном сбое проверки не теряем заявку: повтор выполнит tick().
+				if (e.api != 400)
+				{
+					s_.execute("UPDATE users SET join_pending=1,retry_at=? WHERE id=?",
+							   {s_.time() + std::max(60, e.retry_after), uid});
+					throw;
+				}
+			}
+		}
 		s_.execute("UPDATE users SET join_pending=1,retry_at=0 WHERE id=?", {uid});
 		resolve_join(uid);
 	}
@@ -2029,12 +2099,15 @@ namespace jk
 			auto url = s_.setting("join_link");
 			if (url.empty())
 			{
-				send(uid, "Вы подтверждены. Владелец ещё не настроил ссылку на группу.");
+				send(uid, "Вы подтверждены. Владелец ещё не настроил ссылку на группу.",
+					 {row(button("Попробовать снова", "join")),
+					  row(button("Главное меню", "menu"))});
 			}
 			else
 			{
-				send(uid, "Подайте заявку по ссылке. Бот проверит ваш Telegram ID.",
-					 {row(link("Подать заявку", url))});
+				send(uid, "Вы подтверждены. Откройте группу по кнопке.",
+					 {row(link("Войти в группу", url)),
+					  row(button("Главное меню", "menu"))});
 			}
 		}
 	}
@@ -2066,12 +2139,12 @@ namespace jk
 					screen_.first_name = text(user, "first_name");
 					auto input = trim(text(m, "text"));
 					// Команды /start, /id и другие не переписывают старый экран.
-					// При текстовом шаге используем только последний экран текущего процесса.
+					// После текстового ввода новый экран отправляется ниже сообщения пользователя; старые кнопки снимаем отдельно.
 					if (!input.empty() && !input.starts_with('/') && !text(s_.flow(uid), "step").empty())
 					{
 						if (auto it = prompts_.find(uid); it != prompts_.end())
 						{
-							screen_.message = it->second;
+							screen_.previous_prompt = it->second;
 						}
 					}
 				}
