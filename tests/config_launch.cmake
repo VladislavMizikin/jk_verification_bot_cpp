@@ -1,0 +1,77 @@
+# Проверка переносимого запуска без сети, токенов и реальных пользовательских данных.
+# Автор: Мизикин Владислав. Дата: 27.11.2026.
+cmake_minimum_required(VERSION 3.24)
+if(NOT DEFINED BOT OR NOT EXISTS "${BOT}")
+    message(FATAL_ERROR "Не найден исполняемый файл jk_bot.")
+endif()
+string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef suffix)
+set(root "${CMAKE_CURRENT_BINARY_DIR}/launch test ${suffix}")
+set(local "${root}/local/JK_Assorty_Bot/TestCpp")
+set(home "${root}/home")
+set(work "${root}/work")
+file(MAKE_DIRECTORY "${local}" "${home}" "${work}")
+
+# Подменяем системные каталоги только для дочернего процесса; реальный токен исключён.
+function(expect_error expected xdg home_dir localappdata)
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env --unset=TELEGRAM_BOT_TOKEN
+                "LOCALAPPDATA=${localappdata}" "XDG_CONFIG_HOME=${xdg}" "HOME=${home_dir}"
+                "${BOT}" ${ARGN}
+        WORKING_DIRECTORY "${work}"
+        RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err
+        ENCODING UTF-8 TIMEOUT 10)
+    if(NOT "${result}" STREQUAL "1" OR NOT "${err}" MATCHES "${expected}")
+        message(FATAL_ERROR "Ожидалось: ${expected}; код: ${result}; stdout: ${out}; stderr: ${err}")
+    endif()
+endfunction()
+
+set(valid [=[{"group_id":0,"owner_id":0,"houses":{"1":"Дом 1"},"data_dir":"data_cpp"}]=])
+set(native_true [=[{"group_id":0,"owner_id":0,"houses":{"1":"Дом 1"},"data_dir":"data_cpp","native_ca":true}]=])
+set(native_invalid [=[{"group_id":0,"owner_id":0,"houses":{"1":"Дом 1"},"native_ca":"true"}]=])
+set(backup "${root}/backup.sqlite3")
+
+# Отсутствующий локальный файл не заменяется файлом из текущего каталога.
+file(WRITE "${work}/config.json" "${valid}")
+expect_error("Локальный config.json отсутствует" "${root}/local" "${home}" "${root}/local"
+             --local-config --backup "${backup}")
+
+# Действующий формат конфигурации не требует изменения, база привязана к выбранному файлу.
+file(WRITE "${local}/config.json" "${valid}")
+expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"
+             --local-config --backup "${backup}")
+if(NOT EXISTS "${local}/data_cpp/instance_cpp.lock" OR EXISTS "${work}/data_cpp")
+    message(FATAL_ERROR "Неверный каталог данных локального запуска.")
+endif()
+expect_error("TELEGRAM_BOT_TOKEN" "${root}/local" "${home}" "${root}/local"
+             --local-config --check)
+
+# Наличие локальной настройки TLS не делает резервное копирование сетевой операцией.
+file(WRITE "${local}/config.json" "${native_true}")
+expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"
+             --local-config --backup "${backup}")
+file(WRITE "${local}/config.json" "${native_invalid}")
+expect_error("native_ca должен иметь логический тип" "${root}/local" "${home}" "${root}/local"
+             --local-config --check)
+
+# Прежний способ запуска и относительный config.json остаются доступными.
+expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"
+             --config "${work}/config.json" --backup "${backup}")
+expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"
+             --backup "${backup}")
+expect_error("Неизвестный аргумент" "${root}/local" "${home}" "${root}/local"
+             --local-config --config "${work}/config.json" --backup "${backup}")
+expect_error("Не определён абсолютный локальный каталог" "relative" "relative" "relative"
+             --local-config --backup "${backup}")
+if(NOT WIN32)
+    # На Linux используем HOME/.config, если XDG_CONFIG_HOME не задан абсолютным путём.
+    set(fallback "${home}/.config/JK_Assorty_Bot/TestCpp")
+    file(MAKE_DIRECTORY "${fallback}")
+    file(WRITE "${fallback}/config.json" "${valid}")
+    expect_error("База ещё не создана" "relative" "${home}" "relative"
+                 --local-config --backup "${backup}")
+    if(NOT EXISTS "${fallback}/data_cpp/instance_cpp.lock")
+        message(FATAL_ERROR "Не сработал резервный путь HOME/.config.")
+    endif()
+endif()
+file(REMOVE_RECURSE "${root}")
+message(STATUS "Проверки локального запуска и совместимости конфигурации пройдены.")

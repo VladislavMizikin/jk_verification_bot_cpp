@@ -4,45 +4,54 @@
  *
  * Конфигурация определяет группу, владельца, справочник домов и каталог данных.
  * Токен читается отдельно из окружения или локального файла .env.
+ * Общие конфигурации запуска используют локальный каталог текущего пользователя.
  *
  * @author Мизикин Владислав
  * @date 27.11.2026
  */
 
 #pragma once
-
 #include "util.hpp"
 
 namespace jk
 {
 /// @brief Проверенные параметры экземпляра; нулевые group и owner означают режим настройки.
-	struct Config
-	{
-		/// @brief Идентификаторы супергруппы и владельца Telegram (не статус собственника).
-		Id group{}, owner{};
-		/// @brief Ожидаемое публичное имя владельца и необязательная HTTPS-ссылка на правила.
-		std::string owner_username, policy_url;
-		/// @brief Справочник: стабильный ключ дома → отображаемое наименование.
-		O houses;
-		/// @brief Абсолютный каталог реестра и блокировки экземпляра.
-		std::filesystem::path data_dir;
-		/// @brief Период обслуживания в секундах; при чтении ограничивается диапазоном 10–300.
-		int tick_seconds = 30;
-	};
+struct Config
+{
+    /// @brief Идентификаторы супергруппы и владельца Telegram (не статус собственника).
+    Id group{}, owner{};
+    /// @brief Ожидаемое публичное имя владельца и необязательная HTTPS-ссылка на правила.
+    std::string owner_username, policy_url;
+    /// @brief Справочник: стабильный ключ дома → отображаемое наименование.
+    O houses;
+    /// @brief Абсолютный каталог реестра и блокировки экземпляра.
+    std::filesystem::path data_dir;
+    /// @brief Период обслуживания в секундах; при чтении ограничивается диапазоном 10–300.
+    int tick_seconds = 30;
+    /// @brief Явно разрешённое дополнение доверенных CA сертификатами Windows; по умолчанию выключено.
+    bool native_ca = false;
+};
 
+/**
+ * @brief Определить путь к локальному config.json вне каталога исходников.
+ * @return Windows: LOCALAPPDATA/JK_Assorty_Bot/TestCpp/config.json;
+ * Linux: XDG_CONFIG_HOME или HOME/.config с тем же относительным путём.
+ * @throws RuleError Если отсутствует подходящий абсолютный системный каталог.
+ * Файлы и каталоги не создаются; рабочий каталог процесса не используется.
+ */
+std::filesystem::path local_config_path();
 /**
  * @brief Прочитать JSON, проверить параметры и вычислить путь данных.
  * @param file Путь к конфигурации.
  * @return Проверенная конфигурация.
  * @throws RuleError При недопустимых параметрах; ошибки чтения и JSON передаются вызывающему коду.
  */
-	Config load_config(const std::filesystem::path &file);
-
+Config load_config(const std::filesystem::path& file);
 /**
  * @brief Загрузить токен: сначала окружение, затем .env рядом с конфигурацией.
  * @param file Путь к конфигурации, а не к файлу секрета.
  * @return Токен Telegram без внешних кавычек.
  * @throws RuleError Если токен отсутствует или имеет недопустимый формат.
  */
-	std::string get_token(const std::filesystem::path &file);
+std::string get_token(const std::filesystem::path& file);
 } // namespace jk

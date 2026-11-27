@@ -40,4 +40,8 @@ if(BUILD_TESTING)
     add_executable(jk_tests tests/tests.cpp)
     target_link_libraries(jk_tests PRIVATE jk_core)
     add_test(NAME jk_tests COMMAND jk_tests)
+    # Отдельная проверка аргументов и локальных каталогов не обращается к Telegram.
+    add_test(NAME jk_config_launch
+             COMMAND ${CMAKE_COMMAND} "-DBOT=$<TARGET_FILE:jk_bot>"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/config_launch.cmake")
 endif()
