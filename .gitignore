@@ -1,0 +1,8 @@
+/build*/
+/cmake-build*/
+/.idea/
+/.env
+/config.json
+/data*/
+/participants*.json
+*.sqlite3*

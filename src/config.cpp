@@ -1,0 +1,70 @@
+// Конфигурация и чтение секрета. 27.11.2026. Мизикин Владислав.
+#include "config.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <regex>
+namespace jk
+{
+Config load_config(const std::filesystem::path& file)
+{
+    auto j = json::parse(read_text(file));
+    Config c;
+    if (!get(j, "group_id").is_int64() || !get(j, "owner_id").is_int64())
+        throw RuleError("group_id и owner_id должны быть целыми числами.");
+    c.group = n(j, "group_id");
+    c.owner = n(j, "owner_id");
+    if (c.group > 0 || c.owner < 0 || ((c.group == 0) != (c.owner == 0)))
+        throw RuleError("Задайте оба идентификатора либо оба равными 0 для режима настройки.");
+    if (!get(j, "houses").is_object())
+        throw RuleError("Задайте houses.");
+    c.houses = get(j, "houses").as_object();
+    if (c.houses.empty() || c.houses.size() > 30)
+        throw RuleError("От 1 до 30 домов.");
+    for (const auto& kv : c.houses)
+        if (!std::regex_match(std::string(kv.key()), std::regex("[A-Za-z0-9_-]{1,16}")) ||
+            !kv.value().is_string() || str(kv.value()).empty() || utf8_length(str(kv.value())) > 50)
+            throw RuleError("Некорректное описание дома.");
+    c.owner_username = text(j, "owner_username");
+    if (c.owner_username.starts_with('@'))
+        c.owner_username.erase(0, 1);
+    if (!c.owner_username.empty() && !std::regex_match(c.owner_username, std::regex("[A-Za-z0-9_]{4,32}")))
+        throw RuleError("Некорректное имя владельца.");
+    c.policy_url = text(j, "policy_url");
+    if (!c.policy_url.empty() && !c.policy_url.starts_with("https://"))
+        throw RuleError("policy_url должен использовать HTTPS.");
+    auto data = text(j, "data_dir");
+    if (data.empty())
+        data = "data_cpp";
+    c.data_dir = std::filesystem::absolute(file).parent_path() /
+                 std::filesystem::path(std::u8string(data.begin(), data.end()));
+    if (exists(get(j, "tick_seconds")))
+        c.tick_seconds = int(std::clamp<Id>(n(j, "tick_seconds"), 10, 300));
+    return c;
+}
+std::string get_token(const std::filesystem::path& file)
+{
+    std::string token;
+    if (auto s = std::getenv("TELEGRAM_BOT_TOKEN"))
+        token = trim(s);
+    if (token.empty())
+    {
+        auto p = std::filesystem::absolute(file).parent_path() / ".env";
+        if (std::filesystem::exists(p))
+            for (auto line : split(read_text(p), '\n'))
+            {
+                auto pos = line.find('=');
+                if (pos != line.npos && trim(line.substr(0, pos)) == "TELEGRAM_BOT_TOKEN")
+                {
+                    token = trim(line.substr(pos + 1));
+                    if (token.size() >= 2 && ((token.front() == '"' && token.back() == '"') ||
+                                              (token.front() == '\'' && token.back() == '\'')))
+                        token = token.substr(1, token.size() - 2);
+                    break;
+                }
+            }
+    }
+    if (!std::regex_match(token, std::regex("[0-9]+:[A-Za-z0-9_-]+")))
+        throw RuleError("Задайте корректный TELEGRAM_BOT_TOKEN в .env или переменной окружения.");
+    return token;
+}
+} // namespace jk

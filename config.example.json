@@ -1,0 +1,9 @@
+{
+  "group_id": 0,
+  "owner_id": 0,
+  "owner_username": "",
+  "houses": {"1": "Дом 1", "2": "Дом 2", "3": "Дом 3", "4": "Дом 4", "5": "Дом 5"},
+  "data_dir": "data_cpp",
+  "policy_url": "",
+  "tick_seconds": 30
+}
