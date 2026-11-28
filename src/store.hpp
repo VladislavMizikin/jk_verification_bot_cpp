@@ -19,263 +19,263 @@
 namespace jk
 {
 /// @brief Допустимые ключи категорий и отображаемые наименования.
-	extern const O categories;
+extern const O categories;
 /// @brief Начальные сроки (в сутках, кроме invite_hours); применяются при создании настроек.
-	extern const O defaults;
+extern const O defaults;
 
 /**
  * @brief Владелец соединения SQLite и состояния прикладного реестра.
  * Не проверяет административные полномочия в Telegram: вызывающий код обязан
  * проверить их перед административными изменениями. Ожидаемые отказы — RuleError.
  */
-	class Store
-	{
-		/// @brief Единственное соединение с базой, принадлежащее экземпляру Store.
-		sqlite3 *db_{};
-		/// @brief Источник времени Unix; подменяется в испытаниях.
-		std::function<Id()> clock_;
+class Store
+{
+    /// @brief Единственное соединение с базой, принадлежащее экземпляру Store.
+    sqlite3* db_{};
+    /// @brief Источник времени Unix; подменяется в испытаниях.
+    std::function<Id()> clock_;
 
-	public:
-		/**
-		 * @brief Открыть или создать базу, проверить версию схемы, заполнить отсутствующие настройки.
-		 * @param file Путь к SQLite или :memory: для временного реестра.
-		 * @param clock Источник времени в секундах Unix.
-		 */
-		explicit Store(const std::filesystem::path &file, std::function<Id()> clock = now);
+public:
+    /**
+     * @brief Открыть или создать базу, проверить версию схемы, заполнить отсутствующие настройки.
+     * @param file Путь к SQLite или :memory: для временного реестра.
+     * @param clock Источник времени в секундах Unix.
+     */
+    explicit Store(const std::filesystem::path& file, std::function<Id()> clock = now);
 
-		/// @brief Закрыть принадлежащее объекту соединение.
-		~Store();
+    /// @brief Закрыть принадлежащее объекту соединение.
+    ~Store();
 
-		Store(const Store &) = delete;
+    Store(const Store&) = delete;
 
-		Store &operator=(const Store &) = delete;
+    Store& operator=(const Store&) = delete;
 
-		/**
-		 * @brief Транзакция BEGIN IMMEDIATE с автоматическим откатом до явного commit().
-		 * Не предназначена для вложенных транзакций на том же соединении.
-		 */
-		class Tx
-		{
-			Store &s_;
-			bool committed_{};
+    /**
+     * @brief Транзакция BEGIN IMMEDIATE с автоматическим откатом до явного commit().
+     * Не предназначена для вложенных транзакций на том же соединении.
+     */
+    class Tx
+    {
+        Store& s_;
+        bool committed_{};
 
-		public:
-			/// @brief Начать транзакцию записи и зарезервировать доступ к записи.
-			explicit Tx(Store &s);
+    public:
+        /// @brief Начать транзакцию записи и зарезервировать доступ к записи.
+        explicit Tx(Store& s);
 
-			/// @brief Откатить незавершённую транзакцию; исключения отката не распространяются.
-			~Tx();
+        /// @brief Откатить незавершённую транзакцию; исключения отката не распространяются.
+        ~Tx();
 
-			/// @brief Зафиксировать изменения и отключить автоматический откат.
-			void commit();
+        /// @brief Зафиксировать изменения и отключить автоматический откат.
+        void commit();
 
-			Tx(const Tx &) = delete;
-		};
+        Tx(const Tx&) = delete;
+    };
 
-		/// @brief Получить текущее время от внедрённого источника.
-		Id time() const
-		{
-			return clock_();
-		}
+    /// @brief Получить текущее время от внедрённого источника.
+    Id time() const
+    {
+        return clock_();
+    }
 
-		/**
-		 * @brief Выполнить SQL-запрос с позиционными параметрами.
-		 * @return Массив объектов по строкам результата; поддерживаются INTEGER, TEXT и NULL.
-		 */
-		A all(const char *sql, std::initializer_list<json::value_ref> args = {});
+    /**
+     * @brief Выполнить SQL-запрос с позиционными параметрами.
+     * @return Массив объектов по строкам результата; поддерживаются INTEGER, TEXT и NULL.
+     */
+    A all(const char* sql, std::initializer_list<json::value_ref> args = {});
 
-		/// @brief Вернуть первую строку SQL-запроса или JSON null; уникальность результата не проверяется.
-		J one(const char *sql, std::initializer_list<json::value_ref> args = {});
+    /// @brief Вернуть первую строку SQL-запроса или JSON null; уникальность результата не проверяется.
+    J one(const char* sql, std::initializer_list<json::value_ref> args = {});
 
-		/**
-		 * @brief Выполнить SQL без строк результата.
-		 * @return Число изменений по sqlite3_changes().
-		 */
-		Id execute(const char *sql, std::initializer_list<json::value_ref> args = {});
+    /**
+     * @brief Выполнить SQL без строк результата.
+     * @return Число изменений по sqlite3_changes().
+     */
+    Id execute(const char* sql, std::initializer_list<json::value_ref> args = {});
 
-		/// @brief Получить строковое значение настройки или def при отсутствии ключа.
-		std::string setting(std::string_view key, std::string_view def = {});
+    /// @brief Получить строковое значение настройки или def при отсутствии ключа.
+    std::string setting(std::string_view key, std::string_view def = {});
 
-		/// @brief Прочитать целочисленную настройку; отсутствующий ключ даёт 0.
-		Id number(std::string_view key);
+    /// @brief Прочитать целочисленную настройку; отсутствующий ключ даёт 0.
+    Id number(std::string_view key);
 
-		/// @brief Создать или заменить строковое значение настройки.
-		void set(std::string_view key, std::string_view val);
+    /// @brief Создать или заменить строковое значение настройки.
+    void set(std::string_view key, std::string_view val);
 
-		/// @brief Сохранить целочисленную настройку в строковом виде.
-		void set(std::string_view key, Id val)
-		{
-			set(key, std::to_string(val));
-		}
+    /// @brief Сохранить целочисленную настройку в строковом виде.
+    void set(std::string_view key, Id val)
+    {
+        set(key, std::to_string(val));
+    }
 
-		/**
-		 * @brief Привязать реестр к группе, владельцу и боту.
-		 * @throws RuleError Если ранее сохранённый ненулевой идентификатор не совпадает.
-		 */
-		void bind(Id group, Id owner, Id bot);
+    /**
+     * @brief Привязать реестр к группе, владельцу и боту.
+     * @throws RuleError Если ранее сохранённый ненулевой идентификатор не совпадает.
+     */
+    void bind(Id group, Id owner, Id bot);
 
-		/// @brief Добавить запись журнала; actor=0 означает системное действие, subject=0 — отсутствие цели.
-		void audit(Id actor, std::string_view action, Id subject = 0, std::string_view detail = {});
+    /// @brief Добавить запись журнала; actor=0 означает системное действие, subject=0 — отсутствие цели.
+    void audit(Id actor, std::string_view action, Id subject = 0, std::string_view detail = {});
 
-		/// @brief Создать минимальную запись пользователя, если её нет; проверить диапазон Telegram ID.
-		void ensure(Id uid);
+    /// @brief Создать минимальную запись пользователя, если её нет; проверить диапазон Telegram ID.
+    void ensure(Id uid);
 
-		/**
-		 * @brief Обновить признаки аккаунта по объекту User Telegram.
-		 * @param user Объект пользователя.
-		 * @param started Признак обращения в личном чате; сохраняется при последующих наблюдениях.
-		 * @return Telegram ID. Имя обновляется только после согласия и при started=true.
-		 */
-		Id observe(const J &user, bool started = false);
+    /**
+     * @brief Обновить признаки аккаунта по объекту User Telegram.
+     * @param user Объект пользователя.
+     * @param started Признак обращения в личном чате; сохраняется при последующих наблюдениях.
+     * @return Telegram ID. Имя обновляется только после согласия и при started=true.
+     */
+    Id observe(const J& user, bool started = false);
 
-		/// @brief Прочитать запись пользователя или null при отсутствии.
-		J user(Id uid);
+    /// @brief Прочитать запись пользователя или null при отсутствии.
+    J user(Id uid);
 
-		/// @brief Зафиксировать первое согласие; повторное обращение не изменяет исходную дату.
-		void consent(Id uid);
+    /// @brief Зафиксировать первое согласие; повторное обращение не изменяет исходную дату.
+    void consent(Id uid);
 
-		/// @brief Прочитать сохранённый черновик текущего диалога; для неизвестного ID — пустой объект.
-		J flow(Id uid);
+    /// @brief Прочитать сохранённый черновик текущего диалога; для неизвестного ID — пустой объект.
+    J flow(Id uid);
 
-		/// @brief Сохранить черновик диалога; пустой объект завершает его.
-		void flow(Id uid, const J &state);
+    /// @brief Сохранить черновик диалога; пустой объект завершает его.
+    void flow(Id uid, const J& state);
 
-		/// @brief Обновить фактическое членство и статус Telegram; при выходе снять признак legacy.
-		void membership(Id uid, bool present, std::string_view status);
+    /// @brief Обновить фактическое членство и статус Telegram; при выходе снять признак legacy.
+    void membership(Id uid, bool present, std::string_view status);
 
-		/// @brief Прочитать запись о собственнике независимо от действительности.
-		J owner(Id uid);
+    /// @brief Прочитать запись о собственнике независимо от действительности.
+    J owner(Id uid);
 
-		/// @brief Получить действующую запись незаблокированного собственника-человека или null.
-		J active_owner(Id uid);
+    /// @brief Получить действующую запись незаблокированного собственника-человека или null.
+    J active_owner(Id uid);
 
-		/// @brief Прочитать последнюю заявку пользователя независимо от её статуса.
-		J application(Id uid);
+    /// @brief Прочитать последнюю заявку пользователя независимо от её статуса.
+    J application(Id uid);
 
-		/**
-		 * @brief Создать ожидающую заявку с выбранным способом проверки.
-		 * Повторная заявка после завершения предыдущей увеличивает номер редакции.
-		 */
-		void apply(Id uid, std::string_view house, std::string_view apartment, std::string_view method);
+    /**
+     * @brief Создать ожидающую заявку с выбранным способом проверки.
+     * Повторная заявка после завершения предыдущей увеличивает номер редакции.
+     */
+    void apply(Id uid, std::string_view house, std::string_view apartment, std::string_view method);
 
-		/**
-		 * @brief Зафиксировать ручное подтверждение права собственности.
-		 * @param actor ID проверившего лица; его полномочия проверяет вызывающий код.
-		 * @param uid ID проверяемого пользователя.
-		 * @param house Проверенный ключ дома.
-		 * @param apartment Проверенный номер квартиры.
-		 * @param method personal либо online.
-		 * @param doc_date Дата выписки ГГГГ-ММ-ДД, обязательна для online.
-		 * @note Вызывающий код подтверждает личность, документы и согласие пользователя;
-		 * метод не проверяет подлинность ЕГРН. Просроченные рекомендации не восстанавливаются.
-		 */
-		void verify(Id actor, Id uid, std::string_view house, std::string_view apartment, std::string_view method,
-					std::string_view doc_date = {});
+    /**
+     * @brief Зафиксировать ручное подтверждение права собственности.
+     * @param actor ID проверившего лица; его полномочия проверяет вызывающий код.
+     * @param uid ID проверяемого пользователя.
+     * @param house Проверенный ключ дома.
+     * @param apartment Проверенный номер квартиры.
+     * @param method personal либо online.
+     * @param doc_date Дата выписки ГГГГ-ММ-ДД, обязательна для online.
+     * @note Вызывающий код подтверждает личность, документы и согласие пользователя;
+     * метод не проверяет подлинность ЕГРН. Просроченные рекомендации не восстанавливаются.
+     */
+    void verify(Id actor, Id uid, std::string_view house, std::string_view apartment, std::string_view method,
+                std::string_view doc_date = {});
 
-		/// @brief Отклонить ожидающую заявку и зарегистрировать решение проверяющего.
-		void reject(Id actor, Id uid);
+    /// @brief Отклонить ожидающую заявку и зарегистрировать решение проверяющего.
+    void reject(Id actor, Id uid);
 
-		/// @brief Продлить действующую верификацию по декларации собственника в последние 30 суток.
-		void renew_owner(Id uid);
+    /// @brief Продлить действующую верификацию по декларации собственника в последние 30 суток.
+    void renew_owner(Id uid);
 
-		/// @brief Отозвать запись собственника и все выданные им незавершённые и действующие рекомендации.
-		void revoke_owner(Id actor, Id uid);
+    /// @brief Отозвать запись собственника и все выданные им незавершённые и действующие рекомендации.
+    void revoke_owner(Id actor, Id uid);
 
-		/// @brief Зафиксировать истечение приглашений и рекомендаций, включая утративших действующего поручителя.
-		void expire();
+    /// @brief Зафиксировать истечение приглашений и рекомендаций, включая утративших действующего поручителя.
+    void expire();
 
-		/// @brief Число занятых мест собственника: открытые, принятые и действующие непросроченные записи.
-		Id occupied(Id uid);
+    /// @brief Число занятых мест собственника: открытые, принятые и действующие непросроченные записи.
+    Id occupied(Id uid);
 
-		/// @brief Получить настроенный срок для категории рекомендации в секундах.
-		Id duration(std::string_view category);
+    /// @brief Получить настроенный срок для категории рекомендации в секундах.
+    Id duration(std::string_view category);
 
-		/**
-		 * @brief Зарезервировать одно из четырёх мест и создать одноразовое приглашение.
-		 * @param uid Действующий собственник.
-		 * @param category Ключ категории.
-		 * @param reason Обязательное основание для other.
-		 * @return ID рекомендации и исходный случайный секрет. В реестре сохраняется только хеш.
-		 */
-		std::pair<Id, std::string> new_invite(Id uid, std::string_view category, std::string reason = {});
+    /**
+     * @brief Зарезервировать одно из четырёх мест и создать одноразовое приглашение.
+     * @param uid Действующий собственник.
+     * @param category Ключ категории.
+     * @param reason Обязательное основание для other.
+     * @return ID рекомендации и исходный случайный секрет. В реестре сохраняется только хеш.
+     */
+    std::pair<Id, std::string> new_invite(Id uid, std::string_view category, std::string reason = {});
 
-		/// @brief Прочитать рекомендацию по внутреннему ID независимо от состояния.
-		J rec(Id rid);
+    /// @brief Прочитать рекомендацию по внутреннему ID независимо от состояния.
+    J rec(Id rid);
 
-		/// @brief Закрепить приглашение за кандидатом по исходному секрету. Возвращает ID рекомендации.
-		Id claim(Id uid, std::string_view token);
+    /// @brief Закрепить приглашение за кандидатом по исходному секрету. Возвращает ID рекомендации.
+    Id claim(Id uid, std::string_view token);
 
-		/**
-		 * @brief Закрепить приглашение за кандидатом по хешу секрета.
-		 * @return ID рекомендации. Повторный переход того же кандидата допустим до принятия категории.
-		 */
-		Id claim_digest(Id uid, std::string_view hash);
+    /**
+     * @brief Закрепить приглашение за кандидатом по хешу секрета.
+     * @return ID рекомендации. Повторный переход того же кандидата допустим до принятия категории.
+     */
+    Id claim_digest(Id uid, std::string_view hash);
 
-		/**
-		 * @brief Зафиксировать согласие кандидата с категорией и удалить хеш приглашения.
-		 * @return ID рекомендующего собственника; допуск ещё не предоставляется.
-		 */
-		Id accept(Id uid, Id rid);
+    /**
+     * @brief Зафиксировать согласие кандидата с категорией и удалить хеш приглашения.
+     * @return ID рекомендующего собственника; допуск ещё не предоставляется.
+     */
+    Id accept(Id uid, Id rid);
 
-		/**
-		 * @brief Активировать рекомендацию после согласия кандидата и решения действующего собственника.
-		 * @return ID кандидата.
-		 */
-		Id confirm(Id uid, Id rid);
+    /**
+     * @brief Активировать рекомендацию после согласия кандидата и решения действующего собственника.
+     * @return ID кандидата.
+     */
+    Id confirm(Id uid, Id rid);
 
-		/**
-		 * @brief Отозвать приглашение или рекомендацию по решению одной из её сторон.
-		 * @return ID кандидата или 0, если он ещё не определён.
-		 */
-		Id revoke_rec(Id actor, Id rid);
+    /**
+     * @brief Отозвать приглашение или рекомендацию по решению одной из её сторон.
+     * @return ID кандидата или 0, если он ещё не определён.
+     */
+    Id revoke_rec(Id actor, Id rid);
 
-		/// @brief Продлить действующую рекомендацию её собственником в последние 30 суток.
-		void renew_rec(Id uid, Id rid);
+    /// @brief Продлить действующую рекомендацию её собственником в последние 30 суток.
+    void renew_rec(Id uid, Id rid);
 
-		/**
-		 * @brief Создать предложение смены категории с новой редакцией, не меняя действующую категорию.
-		 * @return ID кандидата, которому требуется подтвердить предложение.
-		 */
-		Id change_rec(Id uid, Id rid, std::string_view category, std::string reason = {});
+    /**
+     * @brief Создать предложение смены категории с новой редакцией, не меняя действующую категорию.
+     * @return ID кандидата, которому требуется подтвердить предложение.
+     */
+    Id change_rec(Id uid, Id rid, std::string_view category, std::string reason = {});
 
-		/**
-		 * @brief Принять или отклонить предложение конкретной редакции от имени кандидата.
-		 * При принятии срок не увеличивается сверх ранее установленного.
-		 */
-		void decide_change(Id uid, Id rid, Id revision, bool agree);
+    /**
+     * @brief Принять или отклонить предложение конкретной редакции от имени кандидата.
+     * При принятии срок не увеличивается сверх ранее установленного.
+     */
+    void decide_change(Id uid, Id rid, Id revision, bool agree);
 
-		/// @brief Получить одно действующее основание по рекомендации действующего собственника или null.
-		J valid_rec(Id uid);
+    /// @brief Получить одно действующее основание по рекомендации действующего собственника или null.
+    J valid_rec(Id uid);
 
-		/**
-		 * @brief Вычислить право доступа: согласие, отсутствие блокировки и признака бота, действующее основание.
-		 * Не учитывает фактическое членство, административные исключения из проверки и отсрочки.
-		 */
-		bool eligible(Id uid);
+    /**
+     * @brief Вычислить право доступа: согласие, отсутствие блокировки и признака бота, действующее основание.
+     * Не учитывает фактическое членство, административные исключения из проверки и отсрочки.
+     */
+    bool eligible(Id uid);
 
-		/**
-		 * @brief Получить причину возможного исключения с учётом кампании, отсрочек и защищённых ролей.
-		 * @return Пустая строка при отсутствии оснований для исключения. Это локальная оценка,
-		 * перед сетевым исключением требуется актуальная проверка членства и полномочий.
-		 */
-		std::string exclusion_reason(Id uid);
+    /**
+     * @brief Получить причину возможного исключения с учётом кампании, отсрочек и защищённых ролей.
+     * @return Пустая строка при отсутствии оснований для исключения. Это локальная оценка,
+     * перед сетевым исключением требуется актуальная проверка членства и полномочий.
+     */
+    std::string exclusion_reason(Id uid);
 
-		/**
-		 * @brief Изменить административную блокировку в реестре. При блокировке отозвать основания и заявки;
-		 * снятие блокировки не восстанавливает их. Сетевое исключение выполняет Bot.
-		 */
-		void block(Id actor, Id uid, bool blocked);
+    /**
+     * @brief Изменить административную блокировку в реестре. При блокировке отозвать основания и заявки;
+     * снятие блокировки не восстанавливает их. Сетевое исключение выполняет Bot.
+     */
+    void block(Id actor, Id uid, bool blocked);
 
-		/**
-		 * @brief Создать отдельную согласованную копию SQLite штатным API.
-		 * @param destination Путь к новому файлу; существующий файл не перезаписывается.
-		 */
-		void backup(const std::filesystem::path &destination);
-	};
+    /**
+     * @brief Создать отдельную согласованную копию SQLite штатным API.
+     * @param destination Путь к новому файлу; существующий файл не перезаписывается.
+     */
+    void backup(const std::filesystem::path& destination);
+};
 
 /**
  * @brief Проверить категорию и основание.
  * @return Нормализованное основание для other либо пустая строка для остальных категорий.
  */
-	std::string check_category(std::string_view category, std::string reason);
+std::string check_category(std::string_view category, std::string reason);
 } // namespace jk

@@ -20,197 +20,197 @@
 namespace jk
 {
 /// @brief Собрать диагностику из кодов, не используя URL запроса и тело ответа.
-	static std::string error_text(std::string method, int http, int api, int curl_code, const std::string &stage)
-	{
-		std::string s = "Telegram " + method + ": ";
-		if (curl_code)
-		{
-			s += "libcurl=" + std::to_string(curl_code) + " (" +
-				 curl_easy_strerror(static_cast<CURLcode>(curl_code)) + "); ";
-		}
-		s += "HTTP=" + std::to_string(http) + ", API=" + std::to_string(api);
-		if (!stage.empty())
-		{
-			s += "; " + stage;
-		}
-		return s;
-	}
+static std::string error_text(std::string method, int http, int api, int curl_code, const std::string& stage)
+{
+    std::string s = "Telegram " + method + ": ";
+    if (curl_code)
+    {
+        s += "libcurl=" + std::to_string(curl_code) + " (" +
+            curl_easy_strerror(static_cast<CURLcode>(curl_code)) + "); ";
+    }
+    s += "HTTP=" + std::to_string(http) + ", API=" + std::to_string(api);
+    if (!stage.empty())
+    {
+        s += "; " + stage;
+    }
+    return s;
+}
 
-	ApiError::ApiError(std::string method, int h, int a, int c, int retry, std::string stage)
-			: std::runtime_error(error_text(std::move(method), h, a, c, stage)), http(h), api(a), transport(c),
-			  retry_after(retry)
-	{
-	}
+ApiError::ApiError(std::string method, int h, int a, int c, int retry, std::string stage)
+    : std::runtime_error(error_text(std::move(method), h, a, c, stage)), http(h), api(a), transport(c),
+      retry_after(retry)
+{
+}
 
 /**
  * @brief Принять блок ответа libcurl; ограничение 8 МиБ защищает память устройства.
  * @return Число принятых байтов или 0 при превышении предела/ошибке. Исключения
  * не пересекают границу обратного вызова C.
  */
-	static size_t receive(char *p, size_t s, size_t n, void *dst)
-	{
-		auto &body = *static_cast<std::string *>(dst);
-		if (s && n > SIZE_MAX / s)
-		{
-			return 0;
-		}
-		auto len = s * n;
-		if (len > 8 * 1024 * 1024 || body.size() > 8 * 1024 * 1024 - len)
-		{
-			return 0;
-		}
-		try
-		{
-			body.append(p, len);
-			return len;
-		}
-		catch (...)
-		{
-			return 0;
-		}
-	}
+static size_t receive(char* p, size_t s, size_t n, void* dst)
+{
+    auto& body = *static_cast<std::string*>(dst);
+    if (s && n > SIZE_MAX / s)
+    {
+        return 0;
+    }
+    auto len = s * n;
+    if (len > 8 * 1024 * 1024 || body.size() > 8 * 1024 * 1024 - len)
+    {
+        return 0;
+    }
+    try
+    {
+        body.append(p, len);
+        return len;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
 
-	Telegram::Telegram(std::string token, bool native_ca) : native_ca_(native_ca)
-	{
+Telegram::Telegram(std::string token, bool native_ca) : native_ca_(native_ca)
+{
 #if !defined(_WIN32) || !defined(CURLSSLOPT_NATIVE_CA)
-		if (native_ca_)
-			throw RuleError("--ca-native доступен только в Windows с поддержкой CURLSSLOPT_NATIVE_CA.");
+    if (native_ca_)
+        throw RuleError("--ca-native доступен только в Windows с поддержкой CURLSSLOPT_NATIVE_CA.");
 #endif
-		if (!std::regex_match(token, std::regex("[0-9]+:[A-Za-z0-9_-]+")))
-		{
-			throw RuleError("Некорректный токен.");
-		}
-		if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
-		{
-			throw std::runtime_error("Не удалось инициализировать libcurl.");
-		}
-		base_ = "https://api.telegram.org/bot" + token + "/";
-	}
+    if (!std::regex_match(token, std::regex("[0-9]+:[A-Za-z0-9_-]+")))
+    {
+        throw RuleError("Некорректный токен.");
+    }
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+    {
+        throw std::runtime_error("Не удалось инициализировать libcurl.");
+    }
+    base_ = "https://api.telegram.org/bot" + token + "/";
+}
 
-	Telegram::~Telegram()
-	{
-		curl_global_cleanup();
-	}
+Telegram::~Telegram()
+{
+    curl_global_cleanup();
+}
 
-	std::string Telegram::backend()
-	{
-		auto *v = curl_version_info(CURLVERSION_NOW);
-		return std::string(v->version) + "; TLS: " + (v->ssl_version ? v->ssl_version : "нет");
-	}
+std::string Telegram::backend()
+{
+    auto* v = curl_version_info(CURLVERSION_NOW);
+    return std::string(v->version) + "; TLS: " + (v->ssl_version ? v->ssl_version : "нет");
+}
 
-	J Telegram::call(std::string_view method, O args)
-	{
-		std::string m(method);
-		if (!std::regex_match(m, std::regex("[A-Za-z]+")))
-		{
-			throw std::runtime_error("Некорректное имя метода API.");
-		}
-		std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
-		if (!curl)
-		{
-			throw std::runtime_error("Не удалось создать запрос libcurl.");
-		}
-		std::string url = base_ + m, body, request = json::serialize(args);
-		std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
-				curl_slist_append(nullptr, "Content-Type: application/json"), curl_slist_free_all);
-		if (!headers)
-		{
-			throw std::runtime_error("Не удалось создать заголовок HTTP.");
-		}
-		auto *c = curl.get();
-		const auto option = [&](CURLoption key, auto v)
-		{
-			auto r = curl_easy_setopt(c, key, v);
-			if (r != CURLE_OK)
-			{
-				throw ApiError(m, 0, 0, r, 0, "настройка запроса");
-			}
-		};
-		option(CURLOPT_URL, url.c_str());
-		option(CURLOPT_HTTPHEADER, headers.get());
-		option(CURLOPT_POST, 1L);
-		option(CURLOPT_POSTFIELDS, request.c_str());
-		option(CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(request.size()));
-		option(CURLOPT_CONNECTTIMEOUT, 10L);
-		// Долгий опрос должен успеть завершиться раньше транспортного тайм-аута.
-		option(CURLOPT_TIMEOUT, long(std::max<Id>(20, n(J(args), "timeout") + 15)));
-		option(CURLOPT_WRITEFUNCTION, receive);
-		option(CURLOPT_WRITEDATA, &body);
-		option(CURLOPT_SSL_VERIFYPEER, 1L);
-		option(CURLOPT_SSL_VERIFYHOST, 2L);
+J Telegram::call(std::string_view method, O args)
+{
+    std::string m(method);
+    if (!std::regex_match(m, std::regex("[A-Za-z]+")))
+    {
+        throw std::runtime_error("Некорректное имя метода API.");
+    }
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+    if (!curl)
+    {
+        throw std::runtime_error("Не удалось создать запрос libcurl.");
+    }
+    std::string url = base_ + m, body, request = json::serialize(args);
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
+        curl_slist_append(nullptr, "Content-Type: application/json"), curl_slist_free_all);
+    if (!headers)
+    {
+        throw std::runtime_error("Не удалось создать заголовок HTTP.");
+    }
+    auto* c = curl.get();
+    const auto option = [&](CURLoption key, auto v)
+    {
+        auto r = curl_easy_setopt(c, key, v);
+        if (r != CURLE_OK)
+        {
+            throw ApiError(m, 0, 0, r, 0, "настройка запроса");
+        }
+    };
+    option(CURLOPT_URL, url.c_str());
+    option(CURLOPT_HTTPHEADER, headers.get());
+    option(CURLOPT_POST, 1L);
+    option(CURLOPT_POSTFIELDS, request.c_str());
+    option(CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t(request.size()));
+    option(CURLOPT_CONNECTTIMEOUT, 10L);
+    // Долгий опрос должен успеть завершиться раньше транспортного тайм-аута.
+    option(CURLOPT_TIMEOUT, long(std::max<Id>(20, n(J(args), "timeout") + 15)));
+    option(CURLOPT_WRITEFUNCTION, receive);
+    option(CURLOPT_WRITEDATA, &body);
+    option(CURLOPT_SSL_VERIFYPEER, 1L);
+    option(CURLOPT_SSL_VERIFYHOST, 2L);
 #ifdef CURLSSLOPT_NATIVE_CA
-		// Дополняем штатное хранилище libcurl сертификатами Windows.
-		// Проверки цепочки и имени сервера остаются обязательными.
-		if (native_ca_)
-		{
-			option(CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
-		}
+    // Дополняем штатное хранилище libcurl сертификатами Windows.
+    // Проверки цепочки и имени сервера остаются обязательными.
+    if (native_ca_)
+    {
+        option(CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+    }
 #endif
-		// Не передаём содержащий токен адрес по перенаправлению на другой узел.
-		option(CURLOPT_FOLLOWLOCATION, 0L);
-		option(CURLOPT_NOSIGNAL, 1L);
-		const auto r = curl_easy_perform(c);
-		long http = 0;
-		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
-		// Не используем URL, тело ответа, ERRORBUFFER или verbose: они могут содержать токен и личные данные.
-		if (r != CURLE_OK)
-		{
-			std::string stage;
-			switch (r)
-			{
-				case CURLE_COULDNT_RESOLVE_HOST:
-					stage = "DNS сервера";
-					break;
-				case CURLE_COULDNT_RESOLVE_PROXY:
-					stage = "DNS прокси";
-					break;
-				case CURLE_COULDNT_CONNECT:
-					stage = "TCP-соединение";
-					break;
-				case CURLE_OPERATION_TIMEDOUT:
-					stage = "тайм-аут соединения или ответа";
-					break;
-				case CURLE_PEER_FAILED_VERIFICATION:
-					stage = "проверка сертификата TLS";
-					break;
-				case CURLE_SSL_CONNECT_ERROR:
-					stage = "рукопожатие TLS";
-					break;
-				case CURLE_SSL_CACERT_BADFILE:
-					stage = "хранилище доверенных сертификатов";
-					break;
-				default:
-					stage = "сетевой обмен";
-					break;
-			}
-			throw ApiError(m, int(http), 0, r, 0, stage);
-		}
-		boost::system::error_code ec;
-		auto obj = json::parse(body, ec);
-		if (ec || !obj.is_object())
-		{
-			throw ApiError(m, int(http), 0, 0, 0, "ответ не является объектом JSON Telegram");
-		}
-		// Telegram отклоняет редактирование, если текст и кнопки уже совпадают. Это успешное
-		// отображение нужного экрана, а не повод отправлять его ещё раз. Описание в журнал не выводим.
-		if (method == "editMessageText" && http == 400 && n(obj, "error_code") == 400 &&
-			text(obj, "description").starts_with("Bad Request: message is not modified"))
-		{
-			return true;
-		}
-		// Успех HTTP сам по себе не означает успех метода Telegram: проверяем структуру ответа.
-		if (http < 200 || http >= 300 || !b(obj, "ok") || !obj.as_object().contains("result"))
-		{
-			throw ApiError(m, int(http), int(n(obj, "error_code")), 0,
-						   int(n(get(obj, "parameters"), "retry_after")), "запрос отклонён");
-		}
-		return get(obj, "result");
-	}
+    // Не передаём содержащий токен адрес по перенаправлению на другой узел.
+    option(CURLOPT_FOLLOWLOCATION, 0L);
+    option(CURLOPT_NOSIGNAL, 1L);
+    const auto r = curl_easy_perform(c);
+    long http = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+    // Не используем URL, тело ответа, ERRORBUFFER или verbose: они могут содержать токен и личные данные.
+    if (r != CURLE_OK)
+    {
+        std::string stage;
+        switch (r)
+        {
+        case CURLE_COULDNT_RESOLVE_HOST:
+            stage = "DNS сервера";
+            break;
+        case CURLE_COULDNT_RESOLVE_PROXY:
+            stage = "DNS прокси";
+            break;
+        case CURLE_COULDNT_CONNECT:
+            stage = "TCP-соединение";
+            break;
+        case CURLE_OPERATION_TIMEDOUT:
+            stage = "тайм-аут соединения или ответа";
+            break;
+        case CURLE_PEER_FAILED_VERIFICATION:
+            stage = "проверка сертификата TLS";
+            break;
+        case CURLE_SSL_CONNECT_ERROR:
+            stage = "рукопожатие TLS";
+            break;
+        case CURLE_SSL_CACERT_BADFILE:
+            stage = "хранилище доверенных сертификатов";
+            break;
+        default:
+            stage = "сетевой обмен";
+            break;
+        }
+        throw ApiError(m, int(http), 0, r, 0, stage);
+    }
+    boost::system::error_code ec;
+    auto obj = json::parse(body, ec);
+    if (ec || !obj.is_object())
+    {
+        throw ApiError(m, int(http), 0, 0, 0, "ответ не является объектом JSON Telegram");
+    }
+    // Telegram отклоняет редактирование, если текст и кнопки уже совпадают. Это успешное
+    // отображение нужного экрана, а не повод отправлять его ещё раз. Описание в журнал не выводим.
+    if (method == "editMessageText" && http == 400 && n(obj, "error_code") == 400 &&
+        text(obj, "description").starts_with("Bad Request: message is not modified"))
+    {
+        return true;
+    }
+    // Успех HTTP сам по себе не означает успех метода Telegram: проверяем структуру ответа.
+    if (http < 200 || http >= 300 || !b(obj, "ok") || !obj.as_object().contains("result"))
+    {
+        throw ApiError(m, int(http), int(n(obj, "error_code")), 0,
+                       int(n(get(obj, "parameters"), "retry_after")), "запрос отклонён");
+    }
+    return get(obj, "result");
+}
 
-	bool present(const J &m)
-	{
-		auto s = text(m, "status");
-		return s == "creator" || s == "administrator" || s == "member" ||
-			   (s == "restricted" && b(m, "is_member"));
-	}
+bool present(const J& m)
+{
+    auto s = text(m, "status");
+    return s == "creator" || s == "administrator" || s == "member" ||
+           (s == "restricted" && b(m, "is_member"));
+}
 } // namespace jk
