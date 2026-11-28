@@ -43,7 +43,7 @@ CMake формирует библиотеку `jk_core`, исполняемое 
 
 Требования: CMake 3.24 или новее, компилятор C++20 с поддержкой календарного API `std::chrono`, Ninja, Boost 1.83 или новее, SQLite3, libcurl, OpenSSL Crypto. Для MinGW и Linux также требуется pkg-config.
 
-Предусмотрены профили локальной сборки для Windows (MSYS2 UCRT64) и Linux. `Dockerfile` предназначен для формирования контейнерного образа Linux, в том числе для ARM64.
+Предусмотрены профили локальной сборки для Windows (MSYS2 UCRT64) и Linux. `Dockerfile` предназначен для формирования контейнерного образа Linux, в том числе для ARM64. Сборка образа Linux ARM64 также доступна через [GitHub Actions](docs/build.md#github-actions): процесс выполняет автономные испытания и формирует TAR-архив образа с контрольной суммой SHA-256.
 
 **Windows, терминал MSYS2 UCRT64:**
 

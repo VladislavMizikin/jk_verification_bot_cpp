@@ -3,11 +3,12 @@
 # Не создаёт и не удаляет постоянные данные; конфигурация должна быть подготовлена заранее.
 set -eu
 root=/mnt/usb-49833cde/jk_services
-image=${JK_BOT_IMAGE:-jk-verification-bot:patch09}
+# Тег выбирается явно по сведениям о сборке; устаревший образ не подставляется.
+image=${JK_BOT_IMAGE:?Укажите тег образа в JK_BOT_IMAGE}
 mode=${1:-check}
 case "$mode" in
     check|run) ;;
-    *) echo 'Использование: sh run-bot.sh check|run' >&2; exit 1 ;;
+    *) echo 'Использование: JK_BOT_IMAGE=тег sh run-bot.sh check|run' >&2; exit 1 ;;
 esac
 [ "$#" -le 1 ] || exit 1
 [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/arm64 ]

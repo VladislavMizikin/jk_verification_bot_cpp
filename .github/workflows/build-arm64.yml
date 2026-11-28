@@ -1,0 +1,93 @@
+# Сборка контейнерного образа для Linux ARM64.
+# Автор: Мизикин Владислав. Дата: 28.11.2026.
+name: Сборка ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Сборка и автономные испытания
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Получение исходников
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Подготовка среды сборки
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          docker version
+          docker buildx version
+          # Для экспорта TAR нужен драйвер docker-container, а не docker.
+          docker buildx create --name jk-arm64 --driver docker-container --use
+          docker buildx inspect jk-arm64 --bootstrap
+
+      - name: Компиляция, CTest и экспорт образа
+        run: |
+          set -euo pipefail
+          # Номер запуска и попытки разделяет повторные сборки одного коммита.
+          image="jk-verification-bot:sha-${GITHUB_SHA:0:12}-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          mkdir -p dist
+          # Dockerfile выполняет полный CTest до формирования среды исполнения.
+          # Экспортируем один образ, без индекса аттестаций и публикации в реестре.
+          docker buildx build --builder jk-arm64 \
+            --platform linux/arm64 --pull --provenance=false --sbom=false \
+            --progress=plain --tag "$image" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --output type=docker,dest=dist/jk-bot-arm64.tar,oci-mediatypes=false,compression=gzip \
+            .
+          # Docker 20.10 ожидает manifest.json; проверяем наличие единственного тега.
+          tar -xOf dist/jk-bot-arm64.tar manifest.json | \
+            jq -e --arg image "$image" 'length == 1 and (.[0].RepoTags == [$image] or .[0].RepoTags == ["docker.io/library/" + $image])' >/dev/null
+          printf 'JK_BOT_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+
+      - name: Проверка готового образа
+        run: |
+          set -euo pipefail
+          docker load --input dist/jk-bot-arm64.tar
+          platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$JK_BOT_IMAGE")
+          test "$platform" = linux/arm64
+          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$JK_BOT_IMAGE")
+          test "$revision" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{.Config.User}}' "$JK_BOT_IMAGE")" = 10001:10001
+          # Проверка запуска бинарника и загрузки библиотек без сети, токена и реестра.
+          docker run --rm --pull never --network none --read-only "$JK_BOT_IMAGE" --help
+
+      - name: Контрольная сумма и сведения о сборке
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum jk-bot-arm64.tar > jk-bot-arm64.tar.sha256
+          sha256sum -c jk-bot-arm64.tar.sha256
+          image_id=$(docker image inspect --format '{{.Id}}' "$JK_BOT_IMAGE")
+          printf 'image=%s\ncommit=%s\nplatform=linux/arm64\nimage_id=%s\n' \
+            "$JK_BOT_IMAGE" "$GITHUB_SHA" "$image_id" > image-info.txt
+          cat image-info.txt jk-bot-arm64.tar.sha256
+          {
+            printf '### Образ Linux ARM64\n\n```text\n'
+            cat image-info.txt jk-bot-arm64.tar.sha256
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Сохранение образа и контрольной суммы
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jk-bot-arm64-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            dist/jk-bot-arm64.tar
+            dist/jk-bot-arm64.tar.sha256
+            dist/image-info.txt
+          if-no-files-found: error
+          retention-days: 7

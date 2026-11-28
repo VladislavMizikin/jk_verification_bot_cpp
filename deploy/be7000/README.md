@@ -106,27 +106,53 @@ Get-SmbConnection | Format-List ServerName,ShareName,UserName,Dialect,Encrypted,
 
 ## 3. Сборка и экспорт образа
 
-На компьютере или сервере сборки необходимы Docker с поддержкой Linux-контейнеров и Buildx. ARM64-сборка выполняется нативно либо через эмуляцию на x64. `Dockerfile` использует Debian trixie-slim, запускает CTest в стадии сборки и не включает рабочие секреты в образ. Для воспроизводимого выпуска рекомендуется фиксировать digest базового образа и версии зависимостей.
+### GitHub Actions
 
-Пример из корня репозитория в PowerShell при настроенной среде Docker (тег соответствует значению по умолчанию в `run-bot.sh`):
+Рекомендуемый способ — процесс **Сборка ARM64** на GitHub. Он использует существующий Dockerfile и выполняет CTest до формирования среды исполнения. Инструкция запуска и состав результатов приведены в [руководстве разработчика](../../docs/build.md#github-actions).
+
+Скачайте архив из раздела **Artifacts** завершённого запуска и распакуйте его, например в `dist/`. В PowerShell из корня репозитория проверьте сведения об образе и контрольную сумму:
 
 ```powershell
-docker buildx build --platform linux/arm64 --provenance=false --load -t jk-verification-bot:patch09 .
-if ($LASTEXITCODE -ne 0) { throw 'Сборка не выполнена' }
-docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' jk-verification-bot:patch09
-New-Item -ItemType Directory -Force dist | Out-Null
-docker save -o dist/jk-bot-patch09-arm64.tar jk-verification-bot:patch09
-if ($LASTEXITCODE -ne 0) { throw 'Экспорт не выполнен' }
-Get-FileHash dist/jk-bot-patch09-arm64.tar -Algorithm SHA256
+Get-Content dist/image-info.txt
+$expected = ((Get-Content dist/jk-bot-arm64.tar.sha256 -Raw).Trim() -split '\s+')[0]
+$actual = (Get-FileHash dist/jk-bot-arm64.tar -Algorithm SHA256).Hash
+if ($actual -ne $expected) { throw 'Контрольная сумма не совпадает' }
+$actual
 ```
 
-Ожидаемая архитектура — `linux/arm64`. Сохраните контрольную сумму SHA-256. Для другого тега при запуске задаётся переменная `JK_BOT_IMAGE`. Импорт архива, сформированного современным Docker, на Engine 20.10.17 должен быть проверен отдельно.
+В `image-info.txt` должны быть указаны нужный исходный коммит, платформа `linux/arm64`, тег и идентификатор образа. Сохраните сведения о сборке и исходную контрольную сумму вне общего ресурса PSSD.
+
+### Локальная сборка (альтернатива)
+
+На компьютере с настроенным Docker для Linux-контейнеров и Buildx можно сформировать аналогичный архив. ARM64-сборка выполняется нативно либо через настроенную эмуляцию на x64. Используйте чистую рабочую копию с зафиксированными изменениями. Пример в PowerShell:
+
+```powershell
+$commit = git rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось определить коммит' }
+$image = "jk-verification-bot:local-$($commit.Substring(0,12))-$(Get-Date -Format yyyyMMddHHmmss)"
+New-Item -ItemType Directory -Force dist | Out-Null
+docker buildx create --name jk-arm64 --driver docker-container --use
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать среду сборки' }
+docker buildx build --builder jk-arm64 --platform linux/arm64 --pull --provenance=false --sbom=false --tag $image --label "org.opencontainers.image.revision=$commit" --output type=docker,dest=dist/jk-bot-arm64.tar,oci-mediatypes=false,compression=gzip .
+if ($LASTEXITCODE -ne 0) { throw 'Сборка не выполнена' }
+docker load --input dist/jk-bot-arm64.tar
+if ($LASTEXITCODE -ne 0) { throw 'Импорт не выполнен' }
+$platform = docker image inspect --format '{{.Os}}/{{.Architecture}}' $image
+if ($LASTEXITCODE -ne 0 -or $platform -ne 'linux/arm64') { throw 'Неверная платформа образа' }
+$id = docker image inspect --format '{{.Id}}' $image
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось определить ID образа' }
+$hash = (Get-FileHash dist/jk-bot-arm64.tar -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  jk-bot-arm64.tar" | Set-Content -Encoding ASCII dist/jk-bot-arm64.tar.sha256
+@("image=$image", "commit=$commit", "platform=$platform", "image_id=$id") | Set-Content -Encoding ASCII dist/image-info.txt
+```
+
+При повторных сборках используйте уже созданную среду `jk-arm64` вместо повторного вызова `docker buildx create`. Для обоих способов используется Docker TAR одного образа; фактическая совместимость экспорта с Docker Engine 20.10.17 должна быть подтверждена импортом на целевой платформе.
 
 ## 4. Передача и импорт образа
 
 ### Через SMB
 
-Скопируйте TAR-архив образа на `Z:` (каталог `shared`). Служебные данные, токен и рабочая конфигурация через этот ресурс не передаются. На время проверки и импорта исключите изменение архива другими клиентами, в том числе через Mi Home; файловый сервер можно временно остановить командой `docker stop jk-samba`.
+Скопируйте `jk-bot-arm64.tar` на `Z:` (каталог `shared`). Служебные данные, токен и рабочая конфигурация через этот ресурс не передаются. На время проверки и импорта исключите изменение архива другими клиентами, в том числе через Mi Home; файловый сервер можно временно остановить командой `docker stop jk-samba`.
 
 В терминале SimpleDocker вычислите контрольную сумму на накопителе:
 
@@ -134,7 +160,7 @@ Get-FileHash dist/jk-bot-patch09-arm64.tar -Algorithm SHA256
 docker run --rm --pull never --network none \
   --mount type=bind,source=/mnt/usb-49833cde/shared,target=/transfer,readonly \
   --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
-  -c 'sha256sum /transfer/jk-bot-patch09-arm64.tar'
+  -c 'sha256sum /transfer/jk-bot-arm64.tar'
 ```
 
 При совпадении SHA-256 с исходной копией импортируйте образ:
@@ -143,18 +169,20 @@ docker run --rm --pull never --network none \
 docker run --rm --pull never --network none \
   --mount type=bind,source=/mnt/usb-49833cde/shared,target=/transfer,readonly \
   --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
-  -c 'cat /transfer/jk-bot-patch09-arm64.tar' | docker load
-docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' jk-verification-bot:patch09
+  -c 'cat /transfer/jk-bot-arm64.tar' | docker load
+# Подставьте точный тег из поля image файла image-info.txt.
+export JK_BOT_IMAGE='jk-verification-bot:sha-<SHA>-<запуск>.<попытка>'
+docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$JK_BOT_IMAGE"
 ```
 
-Архив передаётся двоичным потоком; не добавляйте `-t` или `-it` к команде чтения. Если Samba была остановлена, запустите её через `docker start jk-samba` и проверьте доступность ресурса. При несовпадении контрольной суммы образ не импортируйте.
+Сверьте платформу и идентификатор загруженного образа с `image-info.txt`. Архив передаётся двоичным потоком; не добавляйте `-t` или `-it` к команде чтения. Если Samba была остановлена, запустите её через `docker start jk-samba` и проверьте доступность ресурса. При несовпадении контрольной суммы образ не импортируйте.
 
 ### Резервная передача по HTTP
 
 При отсутствии SMB сценарий [`serve-image.ps1`](serve-image.ps1) позволяет передать один несекретный архив с компьютера Windows. Требуется PowerShell от администратора, свободный порт 8088 и актуальный LAN-адрес компьютера. Сценарий создаёт временное правило Windows Firewall для адреса маршрутизатора и удаляет его после завершения. HTTP не шифрует содержимое.
 
 ```powershell
-.\deploy\be7000\serve-image.ps1 -File dist\jk-bot-patch09-arm64.tar -BindAddress 192.168.31.131
+.\deploy\be7000\serve-image.ps1 -File dist\jk-bot-arm64.tar -BindAddress 192.168.31.131
 ```
 
 Замените адрес на фактический. Если `shared` ещё не создан, выполните в терминале SimpleDocker:
@@ -198,14 +226,14 @@ docker run --rm --pull never --network bridge \
 
 Для переноса существующего тестового реестра используйте `--backup` при остановленном исходном экземпляре. Новую базу создавайте только при намеренной инициализации отдельного экземпляра.
 
-Сценарий [`run-bot.sh`](run-bot.sh) поддерживает два режима:
+Сценарий [`run-bot.sh`](run-bot.sh) требует явно заданной переменной `JK_BOT_IMAGE` с точным тегом импортированного образа. Поддерживаются два режима:
 
 | Режим | Назначение |
 | --- | --- |
 | `check` (по умолчанию) | Временный контейнер с `--check`, проверка API без изменения реестра и группы |
 | `run` | Постоянный контейнер `jk-verification-bot` с политикой `unless-stopped` |
 
-Из терминала SimpleDocker выполняется проверенное содержимое сценария; для режима `run` вместо значения по умолчанию `mode=${1:-check}` задаётся `mode=run`. Если файл сценария доступен в среде исполнения Docker CLI, его можно вызвать как `sh run-bot.sh check` или `sh run-bot.sh run`. Не выполняйте непроверенные сценарии с общего ресурса.
+Перед выполнением сценария в терминале SimpleDocker задайте `export JK_BOT_IMAGE` с точным тегом из `image-info.txt`. Затем выполните проверенное содержимое сценария; для режима `run` вместо значения по умолчанию `mode=${1:-check}` задаётся `mode=run`. Если файл сценария доступен в среде исполнения Docker CLI, его можно вызвать как `sh run-bot.sh check` или `sh run-bot.sh run`. Не выполняйте непроверенные сценарии с общего ресурса.
 
 Контейнер работает под UID/GID 10001, в постоянном режиме с корневой файловой системой только для чтения. `/config` подключён для чтения, `/data` — для записи. `--network container:jk-adguard-vpn` предоставляет общий loopback для SOCKS5 без публикации портов. `ENTRYPOINT` требует настроенного прокси; прямой переход на Telegram при отказе прокси запрещён.
 
