@@ -2,7 +2,7 @@
 
 [Описание проекта](../../README.md) · [Руководство разработчика](../../docs/build.md) · [Руководство администратора](../../docs/administration.md)
 
-Инструкция определяет подготовку маршрутизатора, установку Docker, организацию постоянного хранилища, исходящего соединения Telegram через SOCKS5, сетевого файлового ресурса, сборку и установку приложения. Отдельно приведены переход с установки с общим сетевым пространством контейнеров и аварийное восстановление.
+Инструкция определяет подготовку маршрутизатора, установку Docker, организацию постоянного хранилища, исходящего соединения Telegram через SOCKS5, сетевого файлового ресурса, сборку и установку приложения. Отдельно приведены переход с прежних сетевых конфигураций на файловый транспорт SOCKS5 и аварийное восстановление.
 
 ## Содержание
 
@@ -11,10 +11,10 @@
 3. [Образы и постоянные каталоги](#3-образы-и-постоянные-каталоги)
 4. [Сетевой диск Samba](#4-сетевой-диск-samba)
 5. [Сборка и импорт образа](#5-сборка-и-импорт-образа)
-6. [Выделенная сеть и VPN](#6-выделенная-сеть-и-vpn)
+6. [Файловый транспорт SOCKS5 и VPN](#6-файловый-транспорт-socks5-и-vpn)
 7. [Подготовка конфигурации и перенос данных](#7-подготовка-конфигурации-и-перенос-данных)
 8. [Проверка и запуск приложения](#8-проверка-и-запуск-приложения)
-9. [Переход действующей установки на независимые сети](#9-переход-действующей-установки-на-независимые-сети)
+9. [Переход действующей установки на Unix-сокет](#9-переход-действующей-установки-на-unix-сокет)
 10. [Приёмочные испытания](#10-приёмочные-испытания)
 11. [Обновление и резервирование](#11-обновление-и-резервирование)
 12. [Диагностика и аварийное восстановление](#12-диагностика-и-аварийное-восстановление)
@@ -33,10 +33,10 @@
 | Каталог Docker | `/mnt/usb-49833cde/mi_docker/lib/docker` |
 | Виртуальная память | 256 МБ на PSSD |
 | SimpleDocker | `simple-docker:0.0.7.3`, `http://192.168.31.1:9001/` |
-| VPN | `jk-adguard-vpn`, образ `adguard/adguardvpn-cli:latest` (использовать проверенный локальный образ) |
+| VPN | `jk-adguard-vpn`, производный ARM64-образ `jk-adguard-vpn:sha-...` с socat |
 | Диагностический curl | `curlimages/curl:8.21.0` |
-| Сеть приложения | `jk-net`, internal bridge, `172.30.42.0/24`, шлюз `172.30.42.1` |
-| SOCKS5 | `172.30.42.2:1080`, аутентификация RFC 1929 |
+| Сеть приложения | `none`; VPN: штатная `bridge` |
+| SOCKS5 | `socks5h://localhost/socket/socks5.sock`, RFC 1929; TCP-слушатель VPN `127.0.0.1:1080` |
 | Файловый сервер | `jk-samba`, `crazymax/samba:4.23.8`, TCP 445 на LAN |
 | Файловый ресурс | `\\192.168.31.1\shared`, пользователь `jkshare` |
 | UID/GID | Бот: 10001:10001; файловый ресурс: 10002:10002 |
@@ -45,19 +45,22 @@
 flowchart LR
     PC[Windows] -->|SMB 3.1.1| S[Samba]
     S --- SH[shared]
-    B[C++-бот] -->|SOCKS5 с аутентификацией| V[AdGuard VPN]
-    subgraph N[Внутренняя сеть jk-net]
-        B
-        V
+    subgraph B[C++-бот: network none]
+        C[libcurl]
     end
-    V -->|Стандартная bridge-сеть| T[Telegram Bot API]
-    B --- D[Конфигурация и SQLite]
-    V --- A[Данные авторизации VPN]
+    C -->|SOCKS5 / AF_UNIX| U[proxy_socket/socks5.sock]
+    subgraph V[VPN: bridge]
+        R[socat] -->|TCP loopback| A[AdGuard VPN]
+    end
+    U --> R
+    A --> T[Telegram Bot API]
+    C --- D[Конфигурация и SQLite]
+    A --- P[Данные авторизации VPN]
 ```
 
-Бот подключён только к `jk-net`. VPN подключён одновременно к стандартной `bridge` (исходящий доступ) и `jk-net` (SOCKS5). Сетевые пространства контейнеров независимы. Адрес `172.30.42.2` зарезервирован вне динамического пула `172.30.42.128/25`. Не публикуйте порты бота и SOCKS5. Внутренняя сеть ограничивает внешний обмен, но не является защитой от администратора хоста: доступ хоста к контейнерам и привилегированное управление Docker сохраняются. Учётные данные SOCKS5 не шифруются самим протоколом RFC 1929; поэтому обмен ограничен выделенной сетью. HTTPS до Telegram использует обязательную проверку TLS.
+Контейнер бота запускается с `--network none`. Прокси libcurl подключается к файловому Unix-сокету в общем каталоге PSSD; TCP-посредник socat работает в сетевом пространстве VPN и передаёт байты SOCKS5 на `127.0.0.1:1080`. Аутентификация RFC 1929 выполняется AdGuard CLI, TLS — libcurl и Telegram. Дополнительные IP-мосты, статические адреса и опубликованные порты SOCKS5 не требуются. Контейнеры запускаются независимо, без общей сетевой области. Бот не имеет IP-интерфейса для внешнего обмена. Каталог сокета принадлежит `root:10001` (0710), сокет — `10001:10001` (0600); бот получает каталог только для чтения. Это не защита от привилегированного управления Docker, Mi Home или физического доступа к накопителю.
 
-> **Готовность:** на указанной прошивке проверены установка Docker, сохранение настроек VPN через bind mount, автоматический запуск Docker/VPN/Samba, SMB 3.1.1 с шифрованием, импорт ARM64-образа, перенос SQLite и работа бота с тестовой группой. Выделенная двухсетевая конфигурация, аутентификация SOCKS5 непосредственно в AdGuard CLI и её восстановление после перезагрузки требуют испытания на BE7000 по разделу 10. Не использовать рабочую группу до выполнения критериев приёмки.
+> **Готовность:** на указанной прошивке проверены штатный Docker, сохранение авторизации VPN, автозапуск Docker/VPN/Samba, SMB 3.1.1, импорт ARM64 и работа приложения с перенесённым реестром. На BE7000 экспериментально подтверждён SOCKS5 через файловый сокет при `--network none`, включая отказ с неверным паролем и ответ Telegram HTTP 401 на намеренно неверный токен с правильной аутентификацией SOCKS5. Постоянный производный VPN-образ, конфигурацию слушателя на loopback с аутентификацией и восстановление всей системы после отказов необходимо принять по разделу 10. Не использовать рабочую группу до выполнения критериев приёмки.
 
 ### 1.1. Размещение данных
 
@@ -67,7 +70,7 @@ flowchart LR
 ├── jk_services/                   # Закрытая часть накопителя
 │   ├── adguard_vpn/               # /root контейнера VPN
 │   │   ├── .local/share/adguardvpn-cli/
-│   │   ├── jk-vpn-start-network.sh
+│   │   ├── jk-vpn-start-socket.sh
 │   │   └── socks5.auth
 │   ├── bot_config/                # /config, только чтение в контейнере бота
 │   │   ├── config.json
@@ -75,6 +78,7 @@ flowchart LR
 │   │   └── socks5.auth
 │   ├── bot_data/                  # /data, запись разрешена UID 10001
 │   │   └── registry_cpp.sqlite3
+│   ├── proxy_socket/              # /socket, 0710; временный socks5.sock (0600)
 │   ├── backups/                   # Согласованные копии SQLite, копии настроек
 │   └── samba/                     # config.yml, share.password, служебные файлы
 └── shared/                        # Единственный публикуемый ресурс SMB
@@ -88,7 +92,8 @@ flowchart LR
 - Не создавайте постоянные контейнеры с явно заданными именованными томами. Прошивка 1.1.38 ошибочно интерпретирует имя тома `MountPoints.*.Spec.Source` как путь, что приводит к ошибке 1703 и запрету запуска Docker. Штатный анонимный том SimpleDocker оставляется без изменения.
 - Не используйте `--privileged`, `--cap-add` и подключения каталогов ОС. Штатный `opa-docker-authz` проверяет разрешённые пути и их фактическое существование. Суффикс `:ro` в `-v` не соответствует проверке `Binds`; используйте `--mount`.
 - Не отключайте проверку целостности, плагин авторизации и не изменяйте прошивку для запуска приложения.
-- Docker 20.10.17 не гарантирует автозапуск контейнера с `--network container:...` при перезагрузке. Если владелец пространства ещё не запущен, запуск завершается до выполнения приложения. Независимая сеть исключает эту зависимость. См. [moby #50326](https://github.com/moby/moby/issues/50326).
+- Docker 20.10.17 не гарантирует автозапуск контейнера с `--network container:...` при перезагрузке. Если владелец пространства ещё не запущен, запуск завершается до выполнения приложения. Отдельные сетевые пространства и файловый сокет исключают эту зависимость. См. [moby #50326](https://github.com/moby/moby/issues/50326).
+- На MiWiFi 1.1.38 дополнительные bridge-сети могут блокировать межконтейнерный TCP: в испытании ARP разрешался, но соединение в `jk-net` не устанавливалось; локальный слушатель отвечал. Заводская конфигурация `mi_docker` задаёт `iptables=0`, а штатная зона firewall относится к `br-docker`. Конкретное блокирующее правило не установлено. Не изменяйте firewall или параметры bridge-netfilter ради работы бота.
 
 ## 2. Подготовка маршрутизатора и накопителя
 
@@ -244,151 +249,174 @@ docker exec jk-samba smbstatus -u jkshare
 
 ### 5.1. Сборка ARM64 на GitHub
 
-Выполните коммит и отправьте изменения в `main`. На GitHub откройте **Actions → Сборка ARM64 → Run workflow**, выберите нужную ветку и запустите процесс. Используется `ubuntu-24.04-arm`, существующий Dockerfile, CTest, проверка архитектуры и автономный запуск `--help`. Сборка не требует WSL или Docker на Windows. При ошибке испытаний образ не публикуется.
+Выполните коммит и отправьте изменения в `main`. Сборка выполняется на `ubuntu-24.04-arm`, без WSL/Docker на Windows и без компиляции на роутере. При ошибке CTest или проверки образов артефакт не публикуется. Для обновления существующего VPN сохраните фактические сведения о его базовом образе в **SimpleDocker**:
 
-Скачайте ZIP из Artifacts и распакуйте в локальный каталог `dist` вне общего диска. В архиве находятся `jk-bot-arm64.tar`, `jk-bot-arm64.tar.sha256`, `image-info.txt`. Тег уникален для коммита, номера запуска и попытки. Подробнее: [руководство разработчика](../../docs/build.md#github-actions).
+```sh
+docker image inspect --format '{{.Id}} {{json .RepoDigests}}' adguard/adguardvpn-cli:latest
+```
+
+Откройте **Actions → Сборка ARM64 → Run workflow**, выберите нужную ветку. В поле `vpn_base` укажите проверенный `adguard/adguardvpn-cli@sha256:...` из `RepoDigests` (полное фактическое значение). При новой установке допустим предложенный релизный тег. Не выбирайте произвольный плавающий тег. Сборка VPN использует `Dockerfile.vpn`: устанавливает socat при сборке, проверяет CLI и записывает ID и digest базового образа. При миграции сравните `vpn_base_id` с ID установленного исходного образа; несовпадение означает отдельное обновление AdGuard, которое нельзя совмещать с изменением транспорта без испытания совместимости авторизации.
+
+Скачайте ZIP из Artifacts. В архиве находятся два TAR (`jk-bot-arm64.tar`, `jk-vpn-arm64.tar`), две контрольные суммы `.sha256` и `image-info.txt`. Теги уникальны для коммита, номера запуска и попытки. Подробнее: [руководство разработчика](../../docs/build.md#github-actions).
 
 **Windows**, в каталоге распакованных файлов:
 
 ```powershell
+$project = 'C:\Yandex.Disk\CLion_projects\jk_verification_bot_cpp'
+$head = git -C $project rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Не удалось определить Git HEAD' }
 $info = Get-Content .\image-info.txt
 $info
-$expected = ((Get-Content .\jk-bot-arm64.tar.sha256 -Raw).Trim() -split '\s+')[0]
-$actual = (Get-FileHash .\jk-bot-arm64.tar -Algorithm SHA256).Hash
-if ($actual -ne $expected) { throw 'Контрольная сумма не совпадает' }
+if ($info -notcontains "commit=$head") { throw 'Сборка другого коммита' }
 $buildDir = 'Z:\jk-bot-arm64-build'
 if (Test-Path $buildDir) { throw 'Выберите новый каталог сборки' }
+foreach ($name in @('jk-bot-arm64.tar', 'jk-vpn-arm64.tar')) {
+    $expected = ((Get-Content ".\$name.sha256" -Raw).Trim() -split '\s+')[0]
+    $actual = (Get-FileHash ".\$name" -Algorithm SHA256).Hash
+    if ($actual -ne $expected) { throw "Контрольная сумма не совпадает: $name" }
+    Write-Host "$name SHA256: $actual"
+}
 New-Item -ItemType Directory $buildDir | Out-Null
-Copy-Item .\jk-bot-arm64.tar $buildDir
-$actual
+Copy-Item .\jk-bot-arm64.tar, .\jk-vpn-arm64.tar, .\jk-bot-arm64.tar.sha256, .\jk-vpn-arm64.tar.sha256, .\image-info.txt $buildDir
 ```
 
-Используйте отдельное имя каталога для каждой сборки и согласованно изменяйте путь в следующей команде. Сохраните доверенную исходную SHA-256 и сведения об образе на ПК.
+Используйте отдельные каталоги для каждой сборки и согласованно изменяйте путь на роутере. Сохраните доверенные SHA-256 и сведения об образах на ПК. Сценарии передавайте по разделу 3 из того же коммита; не смешивайте файлы разных версий.
 
 ### 5.2. Импорт на BE7000
-
-**SimpleDocker**:
-
-```sh
-docker run --rm --pull never --network none \
-  --mount type=bind,source=/mnt/usb-49833cde/shared/jk-bot-arm64-build,target=/transfer,readonly \
-  --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
-  -c 'sha256sum /transfer/jk-bot-arm64.tar'
-```
-
-Сумма должна совпасть с результатом Windows. На время проверки и импорта исключите изменение архива другими клиентами Samba и Mi Home. При необходимости остановите Samba после завершения копирования. Затем:
-
-```sh
-docker run --rm --pull never --network none \
-  --mount type=bind,source=/mnt/usb-49833cde/shared/jk-bot-arm64-build,target=/transfer,readonly \
-  --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
-  -c 'cat /transfer/jk-bot-arm64.tar' | docker load
-```
-
-Не используйте `-t` при передаче TAR: выделение псевдотерминала может повредить двоичный поток. Подставьте точный тег из `image-info.txt` (не условное значение ниже):
-
-```sh
-export JK_BOT_IMAGE='jk-verification-bot:sha-<SHA>-<запуск>.<попытка>'
-docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{.Config.User}}' "$JK_BOT_IMAGE"
-docker run --rm --pull never --network none --read-only "$JK_BOT_IMAGE" --help
-```
-
-Сверьте `linux/arm64`, ID образа и `10001:10001`. Справка приложения подтверждает загрузку исполняемого файла и библиотек. При несовпадении не запускайте рабочий процесс. Если Samba остановлена, верните её `docker start jk-samba` и проверьте ресурс.
-
-Локальная сборка допустима на отдельном компьютере с Docker Buildx (см. [сборку](../../docs/build.md)). Резервная передача несекретного TAR по HTTP предусмотрена в [`serve-image.ps1`](serve-image.ps1), но требует отдельного испытания на Windows; основной способ передачи — SMB.
-
-## 6. Выделенная сеть и VPN
-
-Для уже действующей установки с общим сетевым пространством **сначала выполните миграцию по разделу 9**. Не создавайте второй контейнер VPN с тем же каталогом и не меняйте настройки работающего CLI. При новой установке выполните разделы 6–8 последовательно. Перед созданием сети проверьте отсутствие пересечения `172.30.42.0/24` с LAN, маршрутами VPN и существующими Docker-сетями. При пересечении согласованно измените адреса в сценариях, конфигурации и испытаниях, а не расширяйте маршрутизацию.
 
 **SimpleDocker:**
 
 ```sh
-docker network ls
-docker network inspect bridge
-cd /data/be7000-deploy
-sh prepare-network.sh create
-docker network inspect jk-net
+docker run --rm --pull never --network none \
+  --mount type=bind,source=/mnt/usb-49833cde/shared/jk-bot-arm64-build,target=/transfer,readonly \
+  --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
+  -c 'cat /transfer/image-info.txt; cd /transfer && sha256sum jk-bot-arm64.tar jk-vpn-arm64.tar'
 ```
 
-[`prepare-network.sh`](prepare-network.sh) создаёт `bridge --internal` только при отсутствии сети; существующая сеть проверяется, а не заменяется. Если команда не поддерживается или завершается ошибкой, остановите развёртывание и выясните причину. Не используйте `--network host` или общую сетевую область как замену.
-
-Проверьте на временном контейнере возможность подключения к сети, отсутствие внешнего маршрута и прямой связи (используется доступный в обычной bridge-сети внешний адрес):
+Сверьте обе суммы с доверенным результатом Windows. Исключите изменение TAR другими клиентами Samba и Mi Home на время проверки и импорта. Затем импортируйте каждый образ:
 
 ```sh
-docker run --rm --pull never --network jk-net \
-  --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
-  -c 'cat /proc/net/route'
-
-docker run --rm --pull never --network jk-net curlimages/curl:8.21.0 \
-  --noproxy '*' --connect-timeout 5 --max-time 10 -I https://example.com/
+(
+    set -eu
+    for archive in jk-bot-arm64.tar jk-vpn-arm64.tar; do
+        docker run --rm --pull never --network none \
+          --mount type=bind,source=/mnt/usb-49833cde/shared/jk-bot-arm64-build,target=/transfer,readonly \
+          --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
+          -c 'cat "/transfer/$1"' sh "$archive" | docker load
+    done
+)
 ```
 
-У контейнера не должно быть маршрута по умолчанию. Прямой внешний запрос должен завершиться транспортной ошибкой; для различения сетевой изоляции и недоступности контрольного ресурса сравните с запросом из обычной `bridge`. Это проверка дополнительной сетевой защиты; обязательный SOCKS5 в приложении действует независимо от неё.
+Не используйте `-t` при передаче TAR: псевдотерминал может повредить двоичный поток. После импорта укажите фактические теги из `image-info.txt`:
+
+```sh
+export JK_BOT_IMAGE='jk-verification-bot:sha-<SHA>-<запуск>.<попытка>'
+export JK_VPN_IMAGE='jk-adguard-vpn:sha-<SHA>-<запуск>.<попытка>'
+docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{.Config.User}}' "$JK_BOT_IMAGE" "$JK_VPN_IMAGE"
+docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.base.id"}}' "$JK_VPN_IMAGE"
+docker run --rm --pull never --network none --read-only "$JK_BOT_IMAGE" --help
+docker run --rm --pull never --network none --entrypoint /bin/sh "$JK_VPN_IMAGE" \
+  -c 'test -x /opt/adguardvpn_cli/adguardvpn-cli && socat -V'
+```
+
+Сверьте `linux/arm64`, идентификаторы обоих образов, ID базового VPN, пользователя бота `10001:10001` и фактическое наличие socat. Если Samba остановлена, верните её и проверьте ресурс. Прежние образы сохраняйте для отката.
+
+Локальная сборка допустима на отдельном компьютере с Docker Buildx (см. [сборку](../../docs/build.md)). Резервная передача несекретного TAR по HTTP предусмотрена в [`serve-image.ps1`](serve-image.ps1), но требует отдельного испытания на Windows; основной способ передачи — SMB.
+
+## 6. Файловый транспорт SOCKS5 и VPN
+
+Для действующей установки сначала выполните миграцию по разделу 9. Не создавайте второй VPN-контейнер с тем же каталогом и не меняйте настройки работающего CLI. Новая установка выполняется по разделам 6–8.
 
 ### 6.1. Постоянные каталоги и секрет SOCKS5
 
-В **SimpleDocker**, из `/data/be7000-deploy`, с выбранным `JK_BOT_IMAGE`:
+**SimpleDocker** (переменные образов из раздела 5):
 
 ```sh
+cd /data/be7000-deploy
 sh prepare-bot.sh
+sh prepare-network.sh create
 sh prepare-vpn.sh
 ```
 
-[`prepare-bot.sh`](prepare-bot.sh) создаёт отсутствующие `bot_config`, `bot_data`, `backups` (0700, 10001:10001). Проверьте права существующих каталогов. [`prepare-vpn.sh`](prepare-vpn.sh) использует OpenSSL из импортированного образа бота: создаёт при отсутствии `adguard_vpn` (0700), устанавливает [`vpn-start.sh`](vpn-start.sh) как `jk-vpn-start-network.sh` и генерирует пароль SOCKS5 из 32 случайных байтов. Две одинаковые копии `socks5.auth` хранятся отдельно в `adguard_vpn` (root) и `bot_config` (10001). Существующая согласованная пара не перезаписывается. Если файлы отсутствуют частично или различаются, остановитесь и восстановите пару из защищённой копии. Не выводите их через `cat`.
+[`prepare-bot.sh`](prepare-bot.sh) создаёт отсутствующие `bot_config`, `bot_data`, `backups` (0700, 10001:10001). [`prepare-network.sh`](prepare-network.sh) создаёт `proxy_socket` (0710, 0:10001); несмотря на сохранённое имя, дополнительные сети Docker не создаются. Режим `check` проверяет права каталога, не требует работающего VPN и не проверяет наличие самого сокета. [`prepare-vpn.sh`](prepare-vpn.sh) устанавливает [`vpn-start.sh`](vpn-start.sh) как `jk-vpn-start-socket.sh`, не перезаписывая старые сценарии, и генерирует пароль SOCKS5 из 32 случайных байтов при отсутствии обоих файлов `socks5.auth`. Согласованная существующая пара сохраняется. Файлы хранятся отдельно в `adguard_vpn` (0600, root) и `bot_config` (0600, 10001). При несовпадении или частичном отсутствии остановитесь, восстановите пару из защищённой копии; не выводите её в журнал. Подготовка не запускает VPN и не меняет SQLite. Не передавайте каталог сокета через Samba и не включайте его в файловый архив: сокет — объект времени исполнения.
 
 ### 6.2. Авторизация AdGuard VPN
 
-Если данные авторизации отсутствуют, выполните вход один раз во временном контейнере. Если авторизация восстановлена из резервной копии, пропустите этот шаг. Перед входом убедитесь, что контейнер VPN с тем же `/root` не работает.
+Если данные авторизации отсутствуют, выполните вход один раз во временном контейнере. Если авторизация восстановлена из резервной копии, пропустите этот шаг. Перед входом убедитесь, что ни один VPN-контейнер не использует тот же `/root`.
 
 ```sh
 docker run -d --name jk-vpn-login --pull never --network bridge \
   --mount type=bind,source=/mnt/usb-49833cde/jk_services/adguard_vpn,target=/root \
-  --entrypoint /bin/sh adguard/adguardvpn-cli:latest \
+  --entrypoint /bin/sh "$JK_VPN_IMAGE" \
   -c 'while :; do sleep 3600; done'
 docker exec -it jk-vpn-login /opt/adguardvpn_cli/adguardvpn-cli login
 ```
 
-Откройте полученную ссылку на доверенном устройстве и завершите вход. Ссылка, код и учётные данные конфиденциальны. После успешной авторизации остановите и удалите только временный контейнер, сохраняя bind mount:
+Откройте полученную ссылку на доверенном устройстве и завершите вход. Ссылка, код и учётные данные конфиденциальны. После успешной авторизации остановите и удалите только временный контейнер:
 
 ```sh
 docker stop jk-vpn-login && docker rm jk-vpn-login
 ```
 
-Не запускайте `connect` вручную и не используйте штатный entrypoint образа, который настраивает TUN и системную маршрутизацию. Проверьте поддержку нужных параметров CLI командой `config --help` в временном контейнере или по [документации AdGuard VPN CLI](https://github.com/AdguardTeam/AdGuardVPNCLI). Для SOCKS5 на нелокальном адресе обязательна аутентификация. Не выводите `config show` после задания пароля в общедоступный журнал.
+Не запускайте `connect` вручную и не используйте штатный entrypoint, настраивающий TUN. Проверьте поддержку параметров `config --help` в локальном образе или по [документации AdGuard VPN CLI](https://github.com/AdguardTeam/AdGuardVPNCLI). Не выводите `config show` после задания пароля.
 
-### 6.3. Запуск VPN
+### 6.3. Запуск VPN и проверка транспорта
 
 ```sh
 cd /data/be7000-deploy
 sh run-vpn.sh
-```
-
-[`run-vpn.sh`](run-vpn.sh) проверяет конфигурацию сети и файлы, создаёт контейнер в `bridge`, присоединяет его к `jk-net` с адресом `172.30.42.2` **до запуска**, затем запускает и задаёт политику `unless-stopped`. Существующий контейнер автоматически не заменяется. Параметр `JK_VPN_IMAGE` позволяет явно выбрать проверенный локальный образ. `vpn-start.sh` устанавливает режим SOCKS, имя и пароль из файла, адрес и порт, TUN routing NONE, отключает изменение системного DNS и crash reporting. При ошибке настройки не запускается прежний слушатель; настройка повторяется через 15 секунд. После завершения процесса VPN повторно выполняется `connect -f --no-fork`. Секреты не задаются через параметры создания контейнера.
-
-```sh
 docker ps -a
-docker inspect --format '{{.Name}} {{.State.Status}} restart={{.HostConfig.RestartPolicy.Name}} {{json .NetworkSettings.Networks}}' jk-adguard-vpn
+docker inspect --format '{{.Name}} {{.State.Status}} restart={{.HostConfig.RestartPolicy.Name}} network={{.HostConfig.NetworkMode}}' jk-adguard-vpn
 docker port jk-adguard-vpn
 docker logs --tail 60 jk-adguard-vpn 2>&1 | grep -E 'VPN:|SOCKS5_LISTENER|VPN_SS_CONNECTED'
+docker exec jk-adguard-vpn ls -ldn /socket /socket/socks5.sock
 ```
 
-Ожидаются две сети, фиксированный адрес, отсутствие опубликованных портов, слушатель `172.30.42.2:1080` и `VPN_SS_CONNECTED`. Сообщение `VPN: ошибка настройки SOCKS5` требует диагностики версии CLI/поддержки параметров. Не отключайте аутентификацию для устранения ошибки. Проверяйте фактическую передачу данных: команда `status` не является достаточным критерием при запуске с `--no-fork`.
+[`run-vpn.sh`](run-vpn.sh) использует производный образ `JK_VPN_IMAGE`, штатную `bridge`, два bind mount и `unless-stopped`. Существующий контейнер не заменяется автоматически. Сценарий запуска устанавливает SOCKS5 на `127.0.0.1:1080`, имя и пароль из файла, TUN routing NONE, отключает изменение системного DNS и crash reporting. Ошибка настройки не разрешает запуск слушателя с прежними параметрами; настройка повторяется через 15 секунд. Затем запускаются CLI `connect -f --no-fork` и socat. При отказе одного процесса сценарий завершает оба, удаляет только собственный сокет, выдерживает 15 секунд и завершает контейнер с ошибкой; штатная политика Docker перезапускает контейнер. При SIGTERM выполняется очистка, а оставшиеся процессы уничтожаются при завершении контейнера. При старте после аварийного отключения удаляется только оставшийся Unix-сокет в выделенном каталоге; обычный файл или символьная ссылка не удаляется и считаются ошибкой. Пакеты при запуске не устанавливаются. Секреты не входят в параметры создания контейнера, но доступны привилегированному администратору и кратковременно передаются CLI как аргументы.
 
-Проверьте отказ неавторизованного клиента внутри сети, не используя действительные секреты:
+Ожидается `network=bridge`, отсутствие опубликованных портов, `Listening on 127.0.0.1:1080`, `VPN_SS_CONNECTED`, каталог 0710 и Unix-сокет 0600 с UID/GID 10001. Наличие процесса или файла сокета само по себе не подтверждает готовность VPN.
+
+Проверьте отказ без учётных данных и с неверным паролем из контейнера **без IP-сети**:
 
 ```sh
-docker run --rm --pull never --network jk-net curlimages/curl:8.21.0 \
-  -4 -sS -i --noproxy '' --proxy socks5h://172.30.42.2:1080 \
-  --connect-timeout 5 --max-time 15 https://api.telegram.org/bot0:invalid/getMe
-
-docker run --rm --pull never --network jk-net curlimages/curl:8.21.0 \
-  -4 -sS -i --noproxy '' --proxy socks5h://172.30.42.2:1080 \
-  --proxy-user jkbot:invalid --connect-timeout 5 --max-time 15 \
-  https://api.telegram.org/bot0:invalid/getMe
+for mode in no-auth wrong-auth; do
+    (
+        if [ "$mode" = wrong-auth ]; then set -- --proxy-user jkbot:invalid; else set --; fi
+        docker run --rm --pull never --network none --user 10001:10001 \
+          --mount type=bind,source=/mnt/usb-49833cde/jk_services/proxy_socket,target=/socket,readonly \
+          curlimages/curl:8.21.0 -v --noproxy '' \
+          --proxy socks5h://localhost/socket/socks5.sock "$@" \
+          --connect-timeout 5 --max-time 15 https://api.telegram.org/bot0:invalid/getMe
+    )
+done
 ```
 
-Оба запроса должны быть отклонены прокси до получения ответа Telegram. Если получен HTTP 401 от Telegram, аутентификация прокси не обеспечивает требуемый запрет; бот не запускайте. Авторизованный доступ проверяется `--check` в разделе 8. Проверка отсутствия доступа с LAN к SOCKS5 и из других Docker-сетей проводится отдельно.
+Ожидается именно отказ на этапе SOCKS5 (обычно curl 97), а не тайм-аут TCP или отсутствие сокета. HTTP 401 от Telegram в этих двух испытаниях означает, что аутентификация прокси не обеспечивает требуемый запрет. В этом случае не запускайте бот.
+
+Проверка с правильной парой без вывода секрета:
+
+```sh
+docker run --rm --pull never --network none --user 10001:10001 --read-only \
+  --mount type=bind,source=/mnt/usb-49833cde/jk_services/proxy_socket,target=/socket,readonly \
+  --mount type=bind,source=/mnt/usb-49833cde/jk_services/bot_config/socks5.auth,target=/auth,readonly \
+  --entrypoint /bin/sh curlimages/curl:8.21.0 -c '
+    set -eu
+    { IFS= read -r username; IFS= read -r password; } < /auth
+    printf "proxy-user = \"%s:%s\"\n" "$username" "$password" |
+        curl --config - -sS -i --noproxy "" \
+        --proxy socks5h://localhost/socket/socks5.sock --connect-timeout 10 --max-time 30 \
+        https://api.telegram.org/bot0:invalid/getMe
+  '
+```
+
+HTTP 401 с ответом Telegram `Unauthorized: invalid token specified` подтверждает доступность HTTPS через VPN, не проверяет рабочий токен. Для дополнительной проверки отсутствия прямого доступа:
+
+```sh
+docker run --rm --pull never --network none curlimages/curl:8.21.0 \
+  -4 -sS -I --noproxy '*' --connect-timeout 5 --max-time 10 https://example.com/
+```
+
+Ожидается ошибка DNS/соединения. Убедитесь, что этот же контрольный ресурс доступен из штатной `bridge`. Проверяйте отсутствие опубликованных портов VPN и недоступность TCP 1080 вне VPN-контейнера. Только затем используйте разделы 7–8.
 
 ## 7. Подготовка конфигурации и перенос данных
 
@@ -479,7 +507,7 @@ docker logs --tail 20 jk-bot-transfer 2>&1 | grep -E 'TRANSFER KEY READY|Fingerp
 
 Дождитесь `TRANSFER KEY READY` и запишите отпечаток. Генерация RSA может занять некоторое время. Срок работы получателя — 3600 секунд после генерации ключа. Не перезапускайте его между шифрованием и расшифровкой: закрытый ключ утрачивается при остановке.
 
-**Windows:** выполните блок, подставив путь созданной копии SQLite и ожидаемые ID. Для новой базы установите `$newRegistry = $true` осознанно; в таком случае резервная копия не требуется. Исходная Windows-конфигурация не меняется. Параметры Linux: `data_dir=/data`, `native_ca=false`, `socks5_proxy=socks5h://172.30.42.2:1080`.
+**Windows:** выполните блок, подставив путь созданной копии SQLite и ожидаемые ID. Для новой базы установите `$newRegistry = $true` осознанно; в таком случае резервная копия не требуется. Исходная Windows-конфигурация не меняется. Параметры Linux: `data_dir=/data`, `native_ca=false`, `socks5_proxy=socks5h://localhost/socket/socks5.sock`.
 
 ```powershell
 & {
@@ -509,7 +537,7 @@ docker logs --tail 20 jk-bot-transfer 2>&1 | grep -E 'TRANSFER KEY READY|Fingerp
         }
         $cfg | Add-Member -NotePropertyName data_dir -NotePropertyValue '/data' -Force
         $cfg | Add-Member -NotePropertyName native_ca -NotePropertyValue $false -Force
-        $cfg | Add-Member -NotePropertyName socks5_proxy -NotePropertyValue 'socks5h://172.30.42.2:1080' -Force
+        $cfg | Add-Member -NotePropertyName socks5_proxy -NotePropertyValue 'socks5h://localhost/socket/socks5.sock' -Force
         [IO.File]::WriteAllText("$temp\config.json", ($cfg | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
         $files = @{ 'config.cms' = "$temp\config.json"; 'env.cms' = "$runDir\.env" }
         if (!$newRegistry) { $files['registry.cms'] = $backup }
@@ -597,7 +625,7 @@ if (Test-Path 'Z:\jk-bot-transfer\registry.cms') { Remove-Item 'Z:\jk-bot-transf
 
 ## 8. Проверка и запуск приложения
 
-До запуска проверьте параметры группы, часов, режима автоисключения и отсутствие второго экземпляра. Токен читается из `.env`, пароль прокси — из `socks5.auth`. Файлы конфигурации подключаются для чтения, реестр — для записи. Для контейнерного образа `--require-socks5` уже включён в ENTRYPOINT. Бот работает как UID/GID 10001, с корневой файловой системой только для чтения и `no-new-privileges`.
+До запуска проверьте параметры группы, часов, режима автоисключения и отсутствие второго экземпляра. Токен читается из `.env`, пароль прокси — из `socks5.auth`. Файлы конфигурации и каталог сокета подключаются для чтения, реестр — для записи. Бот запускается с `--network none`; отсутствие сокета при запуске допустимо в постоянном режиме. Для контейнерного образа `--require-socks5` уже включён в ENTRYPOINT. Бот работает как UID/GID 10001, с корневой файловой системой только для чтения и `no-new-privileges`.
 
 **SimpleDocker:**
 
@@ -606,10 +634,10 @@ cd /data/be7000-deploy
 sh run-bot.sh check
 ```
 
-[`run-bot.sh`](run-bot.sh) проверяет образ, сеть и наличие подготовленных файлов. `check` выполняет только `getMe`, не открывает реестр, не получает обновления и не выполняет действий в группе. Ожидаются сообщения:
+[`run-bot.sh`](run-bot.sh) проверяет образ, каталог Unix-сокета, адрес прокси и наличие подготовленных файлов. `check` выполняет только `getMe`, не открывает реестр, не получает обновления и не выполняет действий в группе. Ожидаются сообщения:
 
 ```text
-Транспорт: обязательный SOCKS5, DNS на прокси; аутентификация SOCKS5
+Транспорт: обязательный SOCKS5, DNS на прокси; Unix-сокет; аутентификация SOCKS5
 Проверка getMe...
 API OK. Бот @<имя>; ID <идентификатор>
 ```
@@ -630,57 +658,47 @@ free -m
 
 Постоянный режим с `--require-socks5` при транспортном отказе, HTTP/API 429 или HTTP 5xx на этапе `getMe`/проверки группы ожидает восстановления сети с повтором через 5–60 секунд. Окончательный отказ API, например 401/403, не маскируется ожиданием; приложение завершается с диагностикой, а Docker может повторить запуск по политике перезапуска. После сетевого сбоя при старте разрешение автоисключения и ожидающее подтверждение сбрасываются при работе с корректно привязанным реестром. В основном цикле используется существующая обработка сетевых ошибок; прямой запасной маршрут отсутствует. Диагностический и разовые режимы сохраняют однократный запрос.
 
-## 9. Переход действующей установки на независимые сети
+## 9. Переход действующей установки на Unix-сокет
 
-Этот раздел предназначен для установки, в которой уже работают `jk-adguard-vpn` и `jk-verification-bot`, но бот был создан с `--network container:...`, а VPN слушает loopback. Состояние файлов и авторизация сохраняются. Не переносите старую Windows-базу повторно. Схема ниже требует приёмочного испытания на BE7000; не изменяйте действующие контейнеры до подготовки новой сборки и проверки сети.
+Раздел применяется к действующей установке с прежним TCP-прокси (`127.0.0.1:1080` при общем сетевом пространстве или `172.30.42.2:1080` при отдельной IP-сети). Не переносите старый реестр с Windows повторно. Актуальная SQLite находится на PSSD.
 
 ### 9.1. Подготовка без остановки сервисов
 
-1. Соберите новый образ на GitHub и импортируйте его по разделу 5. Сохраните предыдущий образ и его тег.
-2. Перенесите и проверьте сценарии по разделу 3. Создайте `jk-net` и выполните проверку изоляции по разделу 6. Проверьте отсутствие пересечения подсетей.
-3. Проверьте, что установленный AdGuard CLI поддерживает необходимые команды конфигурации. Не выводите содержимое секретов:
-
-```sh
-docker exec jk-adguard-vpn /opt/adguardvpn_cli/adguardvpn-cli config --help
-docker exec jk-adguard-vpn /opt/adguardvpn_cli/adguardvpn-cli config set-socks-username --help
-docker exec jk-adguard-vpn /opt/adguardvpn_cli/adguardvpn-cli config set-socks-password --help
-docker exec jk-adguard-vpn /opt/adguardvpn_cli/adguardvpn-cli config set-socks-host --help
-```
-
-Если какой-либо параметр отсутствует, сначала исследуйте версию CLI. Не останавливайте действующий экземпляр и не отключайте защиту прокси.
+1. Соберите и импортируйте оба ARM64-образа по разделу 5. Сверьте ID базового AdGuard, чтобы не совмещать обновление CLI с изменением транспорта. Сохраните прежние образы.
+2. Перенесите сценарии из того же коммита в новый каталог по разделу 3. Укажите `JK_BOT_IMAGE` и `JK_VPN_IMAGE` из сведений сборки. Проверьте `sh prepare-network.sh create` и `sh prepare-network.sh check`.
+3. Проверьте вывод `docker ps -a`, список сетей и параметры существующих контейнеров. В частности, сохраните фактические имена, ID, политику перезапуска, сетевой режим, bind mount и старые теги. Не выводите полную конфигурацию с секретами.
 
 ### 9.2. Остановка и резервирование
 
-Убедитесь через `/status`, что автоисключение выключено. При необходимости выполните `/pause`. На Windows бот должен оставаться остановленным. Убедитесь, что контейнеры `jk-verification-bot-previous` и `jk-adguard-vpn-previous` отсутствуют. В **SimpleDocker**:
+Убедитесь, что автоисключение выключено (`/status`, при необходимости `/pause`). Остановите все экземпляры бота, включая Windows. Отключите автоматический перезапуск прежних контейнеров и остановите их, если они существуют. Если выполнялась диагностика с временным посредником, остановите и удалите **только** диагностический `jk-socket-probe`, предварительно сверив его имя и назначение. Не останавливайте Samba или SimpleDocker.
 
 ```sh
-docker inspect --format '{{.Name}} {{.Image}} {{.HostConfig.NetworkMode}} restart={{.HostConfig.RestartPolicy.Name}}' jk-verification-bot jk-adguard-vpn
+docker ps -a
+# Для обычной установки, в которой оба контейнера существуют:
 docker update --restart=no jk-verification-bot jk-adguard-vpn
 docker stop -t 60 jk-verification-bot
 docker stop jk-adguard-vpn
-docker ps -a
 ```
 
-Проверьте, что оба контейнера остановлены. Сохраните образ предыдущего бота и согласованную копию актуального реестра. Команда `--backup` не требует сети, токена или авторизации прокси:
+При частично завершённой миграции бот может отсутствовать под основным именем, а остановленные прежние контейнеры — иметь суффикс `-previous`. Не переименовывайте и не удаляйте их повторно. Остановите только реально работающие контейнеры, использующие `bot_data`, `bot_config`, `adguard_vpn` и диагностический сокет. Проверьте, что их политика `no`. Не запускайте два VPN с одним `/root` и два бота с одним реестром/токеном.
+
+Создайте согласованную копию с помощью **нового** образа бота (поддерживает оба формата адреса прокси, автономный режим не читает секреты):
 
 ```sh
-OLD_BOT_IMAGE=$(docker inspect --format '{{.Image}}' jk-verification-bot)
-MIGRATION_ID=$(date -u +%Y%m%d-%H%M%S)
-export OLD_BOT_IMAGE MIGRATION_ID
+export MIGRATION_ID=$(date -u +%Y%m%d-%H%M%S)
 printf 'Migration ID: %s\n' "$MIGRATION_ID"
 docker run --rm --pull never --network none --read-only \
   --mount type=bind,source=/mnt/usb-49833cde/jk_services/bot_config,target=/config,readonly \
   --mount type=bind,source=/mnt/usb-49833cde/jk_services/bot_data,target=/data \
   --mount type=bind,source=/mnt/usb-49833cde/jk_services/backups,target=/backups \
-  "$OLD_BOT_IMAGE" --backup "/backups/registry-before-network-$MIGRATION_ID.sqlite3"
+  "$JK_BOT_IMAGE" --backup "/backups/registry-before-network-$MIGRATION_ID.sqlite3"
 ```
 
-При ошибке резервирования не продолжайте. Сохраните выведенное значение `MIGRATION_ID` для отката. Сделайте независимую защищённую копию базы и настроек вне PSSD (раздел 11); локальная копия не защищает от отказа накопителя.
-
-Скопируйте конфигурацию и всё содержимое каталога VPN, включая скрытые файлы, в новый каталог резервирования. Затем измените **только** прежнее значение `socks5_proxy` с loopback на выделенный адрес. Команда рассчитана на конфигурацию с единственным полем `socks5_proxy` и точным значением `socks5h://127.0.0.1:1080`; при несоответствии останавливается. Токен, ID и SQLite не изменяются.
+Сохраните `MIGRATION_ID`. Скопируйте конфигурацию и авторизацию VPN на PSSD, включая скрытые файлы, с сохранением прав. Проверка обычных файлов по SHA-256 и метаданных через `find` не трактует наличие `vpn.socket` как расхождение данных. `diff -qr` может вернуть 1 даже при одинаковых специальных файлах. Выполняйте копирование только при остановленных сервисах.
 
 ```sh
 docker run --rm --pull never --network none --user 0:0 --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=0700 \
   --mount type=bind,source=/mnt/usb-49833cde/jk_services,target=/services \
   --entrypoint /bin/sh "$JK_BOT_IMAGE" -c '
     set -eu
@@ -688,62 +706,96 @@ docker run --rm --pull never --network none --user 0:0 --read-only \
     case "$1" in ""|*[!0-9-]*) exit 1 ;; esac
     base=/services
     save="$base/backups/network-before-$1"
-    test ! -e "$save"
-    test ! -L "$save"
-    test ! -L "$base/bot_config"
-    test ! -L "$base/adguard_vpn"
-    test ! -L "$base/bot_config/config.json"
-    test -s "$base/backups/registry-before-network-$1.sqlite3"
+    db="$base/backups/registry-before-network-$1.sqlite3"
+    test -s "$db"
+    test ! -e "$save" && test ! -L "$save"
+    for name in bot_config adguard_vpn; do test -d "$base/$name" && test ! -L "$base/$name"; done
     mkdir -m 700 "$save"
     cp -a "$base/bot_config" "$save/bot_config"
     cp -a "$base/adguard_vpn" "$save/adguard_vpn"
-    diff -qr "$base/bot_config" "$save/bot_config" >/dev/null
-    diff -qr "$base/adguard_vpn" "$save/adguard_vpn" >/dev/null
-    cfg="$base/bot_config/config.json"
-    old="\"socks5_proxy\"[[:space:]]*:[[:space:]]*\"socks5h://127[.]0[.]0[.]1:1080\""
-    test "$(grep -Ec "$old" "$cfg")" -eq 1
-    tmp=$(mktemp "$base/bot_config/.config.XXXXXX")
-    trap "rm -f -- \"$tmp\"" EXIT
-    sed -E "s#(\"socks5_proxy\"[[:space:]]*:[[:space:]]*)\"socks5h://127[.]0[.]0[.]1:1080\"#\1\"socks5h://172.30.42.2:1080\"#" "$cfg" > "$tmp"
-    test -s "$tmp"
-    chown 10001:10001 "$tmp"
-    chmod 600 "$tmp"
-    mv "$tmp" "$cfg"
-    echo "NETWORK CONFIG STAGED: $save"
+    work=$(mktemp -d)
+    manifest() (
+        cd "$1"
+        find . -type f -exec sha256sum {} + > "$2.files"
+        LC_ALL=C sort -o "$2.files" "$2.files"
+        find . -printf "%y %m %U:%G %p -> %l\n" > "$2.meta"
+        LC_ALL=C sort -o "$2.meta" "$2.meta"
+    )
+    for name in bot_config adguard_vpn; do
+        manifest "$base/$name" "$work/source"
+        manifest "$save/$name" "$work/backup"
+        cmp -s "$work/source.files" "$work/backup.files" || { echo "ERROR: file content: $name" >&2; exit 1; }
+        cmp -s "$work/source.meta" "$work/backup.meta" || { echo "ERROR: metadata: $name" >&2; exit 1; }
+    done
+    sha256sum "$db"
+    echo "BACKUP OK: $save"
   ' sh "$MIGRATION_ID"
 ```
 
-Проверьте успешное завершение обеих операций. Не повторяйте команду при уже существующем каталоге `network-before-*`. Отдельную копию старой конфигурации и VPN из `network-before-*` экспортируйте защищённо или сохраните в проверенном образе PSSD до ввода нового решения. Не используйте обычное копирование через общую Samba для авторизации VPN.
+При неполном результате не повторяйте команду поверх существующего снимка; выясните причину. Сохраните независимую зашифрованную копию базы и снимка вне PSSD по разделу 11.3. До изменения конфигурации проверьте расшифровку и `integrity_check`. Для ранее прерванной миграции сохраняйте также проверенные резервные копии, соответствующие старому работавшему контейнеру; не перезаписывайте их.
 
-### 9.3. Новые контейнеры
+### 9.3. Изменение адреса прокси и запуск
 
-Старые контейнеры остаются остановленными с политикой `no` и переименовываются, чтобы можно было восстановить прежние настройки. Проверьте отсутствие целевых имён до переименования:
+Команда ниже рассчитана на одно поле `socks5_proxy` с одним из двух прежних значений. При иной конфигурации остановитесь. Меняется только поле адреса, не токен, ID и реестр. Перед выполнением убедитесь, что копия из предыдущего шага проверена.
+
+```sh
+docker run --rm --pull never --network none --user 0:0 --read-only \
+  --mount type=bind,source=/mnt/usb-49833cde/jk_services/bot_config,target=/config \
+  --mount "type=bind,source=/mnt/usb-49833cde/jk_services/backups/network-before-$MIGRATION_ID/bot_config,target=/previous,readonly" \
+  --entrypoint /bin/sh "$JK_BOT_IMAGE" -c '
+    set -eu
+    umask 077
+    cfg=/config/config.json
+    test -f "$cfg" && test ! -L "$cfg"
+    cmp -s "$cfg" /previous/config.json || { echo "ERROR: configuration differs from backup"; exit 1; }
+    key="\"socks5_proxy\"[[:space:]]*:"
+    old="socks5h://(127[.]0[.]0[.]1|172[.]30[.]42[.]2):1080"
+    test "$(grep -oE "$key" "$cfg" | wc -l)" -eq 1
+    test "$(grep -oE "$key[[:space:]]*\"$old\"" "$cfg" | wc -l)" -eq 1
+    tmp=$(mktemp /config/.config.XXXXXX)
+    trap "rm -f -- \"$tmp\"" EXIT
+    sed -E "s#($key[[:space:]]*)\"$old\"#\1\"socks5h://localhost/socket/socks5.sock\"#" "$cfg" > "$tmp"
+    test -s "$tmp"
+    grep -q "socks5h://localhost/socket/socks5.sock" "$tmp"
+    chown 10001:10001 "$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$cfg"
+    echo "SOCKET CONFIG OK"
+  '
+```
+
+Сохраните остановленные контейнеры под свободными архивными именами. В обычной установке можно использовать команды ниже после проверки отсутствия целевых имён. Если уже имеются `*-previous`, выберите новые уникальные имена, например `jk-adguard-vpn-bridge-previous` для остановленного двухсетевого VPN; первоначальные контейнеры оставьте нетронутыми. Не выполняйте `docker rename` для отсутствующего контейнера.
 
 ```sh
 docker rename jk-verification-bot jk-verification-bot-previous
 docker rename jk-adguard-vpn jk-adguard-vpn-previous
+```
+
+Используйте **новые** сценарии из текущей сборки:
+
+```sh
 cd /data/be7000-deploy
-sh prepare-network.sh check
+sh prepare-network.sh create
 sh prepare-vpn.sh
 sh run-vpn.sh
 ```
 
-Проверьте VPN по разделу 6.3, включая отказ неавторизованного клиента. Авторизация AdGuard должна сохраниться. При ошибке остановитесь и диагностируйте её или выполните откат, не удаляя сохранённые данные. Затем:
+Проверьте VPN полностью по разделу 6.3, включая оба отрицательных теста и запрос с правильной парой. Авторизация AdGuard должна сохраниться. При ошибке не запускайте бота; получите диагностику или выполните откат. После успешных проверок:
 
 ```sh
 sh run-bot.sh check
 sh run-bot.sh run
 ```
 
-Проверьте журнал, состояние базы, `/start`, `/status` и раздел 10. Удаление предыдущих контейнеров/образов и резервных копий допускается только после согласованного завершения испытаний и проверки резервирования. Автоматическая очистка Docker не применяется.
+Проверьте журнал, состояние реестра, `/start`, `/status` и раздел 10. Не удаляйте прежние контейнеры, образы и резервные копии до согласованной приёмки. Неиспользуемая сеть `jk-net` не нужна новому решению; удалять её разрешено только после проверки, что на неё не ссылаются сохранённые контейнеры и она не требуется для отката. Автоматическая очистка не применяется.
 
 ### 9.4. Откат
 
-Выполняется только для миграции по данному разделу, при наличии проверенного каталога `network-before-$MIGRATION_ID` и сохранённых контейнеров `*-previous`. Откат возвращает прежнюю схему с известным ограничением порядка запуска; после перезагрузки потребуется ручной запуск бота. Новый реестр не заменяется старым автоматически: после запуска нового бота он может содержать более свежие данные.
+Выполняйте при наличии проверенного снимка конфигурации, соответствующих образов и сохранённых контейнеров. Откат к прежней схеме с `--network container:...` возвращает известное ограничение порядка запуска, поэтому после перезагрузки потребуется ручной запуск бота. Двухсетевая конфигурация, не прошедшая проверку TCP, не считается работоспособной точкой отката. Новый реестр не заменяется старым автоматически: после запуска он может содержать более свежие данные.
 
-1. Остановите новые контейнеры (сначала бот, затем VPN), если они существуют, предварительно отключив их политику перезапуска. Переименуйте их в свободные имена `*-failed` либо удалите только после сохранения диагностических сведений. Не выполняйте команды вслепую при частично завершённой миграции.
-2. Убедитесь, что ни один контейнер не использует `adguard_vpn` и `bot_config`. Временно переместите новые каталоги в новый защищённый каталог внутри `backups`, затем скопируйте сохранённые каталоги из `network-before-*` с сохранением прав и скрытых файлов. Не накладывайте старые файлы поверх новых: это может оставить несовместимый `socks5.auth`. Сверьте копии перед запуском. Для восстановления используйте временный контейнер с `--network none`, `cp -a`, `diff -qr`, подключением `jk_services`; перемещение должно выполняться на одном PSSD, пока сервисы остановлены.
-3. Верните прежние имена и политики `unless-stopped` сохранённым контейнерам, запустите VPN и дождитесь восстановления SOCKS5, затем запустите бот. Перед изменением имён сверяйте `docker ps -a`.
+1. Отключите автоматический перезапуск новых контейнеров; остановите сначала бот, затем VPN, если существуют. Сохраните диагностику и переименуйте новые экземпляры в свободные архивные имена. Не выполняйте команды вслепую при частичной миграции.
+2. Убедитесь, что ни один контейнер не использует изменяемые каталоги. Переместите новые `bot_config` и `adguard_vpn` в отдельный защищённый каталог внутри `backups`, затем скопируйте соответствующий проверенный снимок с сохранением владельцев, прав и скрытых файлов. Не накладывайте старые файлы поверх новых; не восстанавливайте рабочие Unix-сокеты из архива. Сверьте обычные файлы по SHA-256 и метаданные по процедуре 9.2 (специальные файлы времени исполнения исключаются из восстановления). При миграции, которая уже была прервана, используйте снимок до исходной работоспособной установки, а не снимок неработающего моста. Если схема базы несовместима, сначала сохраните актуальную базу и отдельно согласуйте восстановление.
+3. Верните прежние имена и политики `unless-stopped` соответствующим сохранённым контейнерам. Запустите прежний VPN, подтвердите SOCKS5 и только затем запустите бот. Сверяйте `docker ps -a` перед каждым действием.
 
 ```sh
 docker rename jk-adguard-vpn-previous jk-adguard-vpn
@@ -751,12 +803,10 @@ docker rename jk-verification-bot-previous jk-verification-bot
 docker update --restart unless-stopped jk-adguard-vpn jk-verification-bot
 docker start jk-adguard-vpn
 docker logs --tail 40 jk-adguard-vpn
-# После подтверждения готовности VPN:
+# Только после подтверждения готовности прежнего VPN:
 docker start jk-verification-bot
 docker logs --tail 40 jk-verification-bot
 ```
-
-Для исправления иной причины отказа используйте актуальные метаданные и независимую копию, а не повторную установку Docker.
 
 ## 10. Приёмочные испытания
 
@@ -764,15 +814,15 @@ docker logs --tail 40 jk-verification-bot
 
 | № | Испытание | Критерий успешности |
 | --- | --- | --- |
-| 1 | `docker network inspect jk-net`, проверка маршрутов | Внутренняя сеть; бот только в `jk-net`, VPN в двух сетях; фиксированный IP |
-| 2 | Запрос из `jk-net` без/с неверным паролем | Отказ до получения HTTP от Telegram; прямой внешний маршрут отсутствует |
+| 1 | `docker inspect` сетевого режима и bind mount | Бот `none`, VPN `bridge`; один общий каталог сокета, бот получает его только для чтения; нет опубликованных портов |
+| 2 | Проверки раздела 6.3 | Отказ SOCKS5 без/с неверным паролем; HTTP 401 с верной парой и тестовым неверным токеном; прямое соединение из `none` невозможно |
 | 3 | `sh run-bot.sh check` | Успешный `getMe` ожидаемого бота, обязательный SOCKS5 с аутентификацией |
 | 4 | Запуск и `/start`, `/status` | Прежний реестр, статусы, рекомендации; автоисключение выключено |
 | 5 | Остановка VPN при работающем боте | Бот не выполняет прямых запросов, фиксирует сетевые ошибки и не исключает участников |
 | 6 | Запуск VPN после остановки | Бот самостоятельно возобновляет обмен и отвечает в Telegram без пересоздания |
 | 7 | Запуск бота при остановленном VPN | Контейнер стартует, приложение ожидает сеть; после запуска VPN самостоятельно выполняет `getMe` и проверку группы |
 | 8 | Штатная перезагрузка BE7000 | Docker, SimpleDocker, VPN, Samba, бот автоматически восстанавливаются, `Z:` доступен, `/status` отвечает |
-| 9 | Перезапуск/пересоздание только VPN | При сохранённых каталоге и IP бот восстанавливает связь без привязки к новому ID VPN |
+| 9 | Перезапуск/пересоздание только VPN | При сохранённом каталоге сокета бот восстанавливает связь без привязки к новому ID VPN |
 | 10 | Потеря/возврат WAN при живом процессе VPN | VPN и бот восстанавливают связь; отсутствие восстановления фиксируется как дефект |
 | 11 | Ресурсы и время | Стабильная маршрутизация, достаточный запас памяти, корректные UTC, отсутствие OOM |
 | 12 | Резервирование и восстановление | Согласованная SQLite проверена, независимая копия доступна, восстановление испытано отдельно |
@@ -806,7 +856,7 @@ date -u
 
 **Windows:** `Get-Content 'Z:\test.txt'`, затем проверка `/start` и `/status` в Telegram. Несогласованные отметки `CREATED`/`Up` требуют проверки часов, а не являются доказательством отказа процесса. При неудаче сохраняйте `docker inspect` и журналы до ручного запуска. Длительное испытание с реальными данными выполняется только после решения вопросов защиты и согласования требований.
 
-Сценарий VPN перезапускает CLI при его завершении. Он не определяет состояние зависшего процесса с неработающим туннелем; контроль фактической связи и автоматическое восстановление такого отказа — отдельная задача. Не считать только `running` или `VPN_SS_CONNECTED` гарантией передачи данных. Политика `unless-stopped` не является мониторингом здоровья. Не использовать `/arm` в рабочей группе до отдельного испытания сохранности истории сообщений и полного импорта состава (см. [администрирование](../../docs/administration.md)).
+Сценарий VPN завершает контейнер при выходе CLI или socat; Docker перезапускает оба процесса. Он не определяет состояние зависшего процесса с неработающим туннелем; контроль фактической связи и автоматическое восстановление такого отказа — отдельная задача. Не считать только `running` или `VPN_SS_CONNECTED` гарантией передачи данных. Политика `unless-stopped` не является мониторингом здоровья. Не использовать `/arm` в рабочей группе до отдельного испытания сохранности истории сообщений и полного импорта состава (см. [администрирование](../../docs/administration.md)).
 
 ## 11. Обновление и резервирование
 
@@ -833,65 +883,108 @@ docker run --rm --pull never --network none --read-only \
 
 ### 11.3. Независимая защищённая копия
 
-Копия на том же PSSD не является защитой от его отказа. Для сохранения SQLite на Windows используйте зашифрованный экспорт с временным сертификатом получателя, созданным на Windows. Не публикуйте закрытый ключ и не вводите секреты в HTTP-терминале. Следующая процедура использует тот же OpenSSL CMS, что и перенос на BE7000; полный обратный экспорт необходимо отдельно проверить на тестовой копии.
+Копия на том же PSSD не защищает от его отказа. Для миграции экспортируйте согласованную SQLite и снимок конфигурации с авторизацией VPN из раздела 9.2. Снимок создаётся при остановленных сервисах и содержит `bot_config`, `adguard_vpn`, обычные и скрытые файлы. Сокеты времени исполнения не являются резервируемыми данными. Для регулярного резервирования только SQLite используйте согласованную копию по разделу 11.2 и тот же механизм CMS, передавая вместо полного снимка один файл базы.
 
-**Windows:** создайте защищённый локальный каталог (не синхронизируемый с облаком) и новый каталог обмена. Проверьте права доступа к каталогу ключа и доступность OpenSSL:
+Для полного архива ниже `MIGRATION_ID` соответствует фактическому имени снимка и базы. Создаётся временный сертификат получателя на Windows, закрытый ключ защищён паролем и **не покидает компьютер**. В `shared` помещаются открытый сертификат и зашифрованный архив, но не открытые настройки или реестр. Полный экспорт с RSA 3072, AES-256-GCM, проверкой SHA-256 и `integrity_check` испытан на BE7000; восстановление всей системы из архива должно испытываться отдельно. Храните ключ и пароль независимо от PSSD и сохраняйте пароль в защищённом хранилище.
+
+**Windows, PowerShell:**
 
 ```powershell
+$ErrorActionPreference = 'Stop'
 $openssl = 'C:\msys64\ucrt64\bin\openssl.exe'
-$local = Join-Path $env:LOCALAPPDATA ('JK_Assorty_Bot\backup-export-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-New-Item -ItemType Directory $local | Out-Null
-New-Item -ItemType Directory 'Z:\jk-backup-export' | Out-Null
-& $openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 1 -subj /CN=JK-Windows-Backup `
+$id = Read-Host 'Идентификатор снимка YYYYMMDD-HHMMSS'
+if ($id -notmatch '^\d{8}-\d{6}$') { throw 'Некорректный идентификатор' }
+$local = Join-Path $env:LOCALAPPDATA "JK_Assorty_Bot\BE7000_Backups\$id"
+$transfer = "Z:\jk-network-backup-$id"
+if ((Test-Path $local) -or (Test-Path $transfer)) { throw 'Каталоги уже существуют' }
+New-Item -ItemType Directory $local -Force | Out-Null
+New-Item -ItemType Directory $transfer | Out-Null
+& $openssl req -x509 -newkey rsa:3072 -sha256 -days 365 -subj /CN=JK-BE7000-Backup `
     -keyout "$local\private.pem" -out "$local\recipient.pem"
 if ($LASTEXITCODE -ne 0) { throw 'Ошибка создания ключа' }
-& $openssl x509 -in "$local\recipient.pem" -noout -fingerprint -sha256
-Copy-Item "$local\recipient.pem" 'Z:\jk-backup-export\recipient.pem'
+Copy-Item "$local\recipient.pem" $transfer
+Get-FileHash "$local\recipient.pem" -Algorithm SHA256
 ```
 
-**SimpleDocker:** выберите точное имя существующей согласованной копии из раздела 11.2 или 9.2. Сверьте отпечаток с Windows до шифрования:
+OpenSSL запросит пароль закрытого ключа. Не используйте `-nodes` для постоянной резервной копии. Храните локальный каталог на защищённом диске, не в общем ресурсе и не в облачной папке. Пароль и закрытый ключ не вводятся в SimpleDocker.
+
+**SimpleDocker:** используйте сохранённый `MIGRATION_ID` из раздела 9.2 (при новой сессии задайте его явно) и SHA-256 базы, полученную при резервировании. Сертификат копируется во временный каталог перед вычислением SHA-256 и последующим шифрованием, чтобы проверялся именно используемый экземпляр файла.
 
 ```sh
-docker run --rm --pull never --network none --read-only \
-  --mount type=bind,source=/mnt/usb-49833cde/shared/jk-backup-export,target=/transfer,readonly \
-  --entrypoint /bin/sh "$JK_BOT_IMAGE" -c 'openssl x509 -in /transfer/recipient.pem -noout -fingerprint -sha256'
-```
-
-После сверки (подставьте фактическое имя копии; `backup` из раздела 11.2 можно использовать в той же сессии):
-
-```sh
-backup='registry-YYYYMMDD-HHMMSS.sqlite3'
-docker run --rm --pull never --network none --user 0:0 --read-only \
+docker run --rm -it --pull never --network none --user 0:0 --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=0700 \
   --mount type=bind,source=/mnt/usb-49833cde/jk_services/backups,target=/backups,readonly \
-  --mount type=bind,source=/mnt/usb-49833cde/shared/jk-backup-export,target=/transfer \
+  --mount "type=bind,source=/mnt/usb-49833cde/shared/jk-network-backup-$MIGRATION_ID,target=/transfer" \
   --entrypoint /bin/sh "$JK_BOT_IMAGE" -c '
     set -eu
     umask 077
-    case "$1" in registry-*.sqlite3) ;; *) exit 1 ;; esac
-    case "$1" in */*) exit 1 ;; esac
-    test -s "/backups/$1"
-    test ! -e /transfer/registry.cms
-    test ! -L /transfer/registry.cms
-    sha256sum "/backups/$1"
+    case "$1" in ""|*[!0-9-]*) exit 1 ;; esac
+    snapshot="network-before-$1"
+    db="registry-before-network-$1.sqlite3"
+    test -s "/backups/$db"
+    test -d "/backups/$snapshot"
+    test ! -e /transfer/backup.cms && test ! -L /transfer/backup.cms
+    cp /transfer/recipient.pem /tmp/recipient.pem
+    actual=$(sha256sum /tmp/recipient.pem); actual=${actual%% *}
+    printf "Enter certificate SHA256 from Windows: "
+    IFS= read -r expected
+    expected=$(printf "%s" "$expected" | tr "A-F" "a-f")
+    [ "$actual" = "$expected" ] || { echo "ERROR: certificate SHA256 mismatch"; exit 1; }
+    printf "Enter verified database SHA256: "
+    IFS= read -r expected
+    expected=$(printf "%s" "$expected" | tr "A-F" "a-f")
+    printf "%s  %s\n" "$expected" "/backups/$db" | sha256sum -c -
+    tar -C /backups \
+      --exclude="$snapshot/adguard_vpn/.local/share/adguardvpn-cli/vpn.socket" \
+      -cf /tmp/backup.tar "$snapshot" "$db"
     openssl cms -encrypt -binary -aes-256-gcm -outform DER \
-      -in "/backups/$1" -out /transfer/registry.cms /transfer/recipient.pem
-    chown 10002:10002 /transfer/registry.cms
-    chmod 600 /transfer/registry.cms
-  ' sh "$backup"
+      -in /tmp/backup.tar -out /tmp/backup.cms /tmp/recipient.pem
+    install -m 600 -o 10002 -g 10002 /tmp/backup.cms /transfer/backup.cms
+    sha256sum /transfer/backup.cms
+    echo "ENCRYPTED BACKUP OK"
+  ' sh "$MIGRATION_ID"
 ```
+
+Сверьте и введите обе запрошенные контрольные суммы. Unix-сокет `vpn.socket` исключается из архива; для иной версии CLI дополнительно определите специальные файлы и исключите только объекты времени исполнения. Открытый TAR и ключи проверки размещаются во временной файловой системе; при активном swap отсутствие следов на PSSD не гарантируется. Доверенность канала передачи контрольных сумм обязательна. Не допускайте изменения каталога обмена другими клиентами.
 
 **Windows**, в той же PowerShell-сессии:
 
 ```powershell
-Copy-Item 'Z:\jk-backup-export\registry.cms' "$local\registry.cms"
-& $openssl cms -decrypt -binary -inform DER -recip "$local\recipient.pem" -inkey "$local\private.pem" `
-    -in "$local\registry.cms" -out "$local\registry.sqlite3"
-if ($LASTEXITCODE -ne 0) { throw 'Ошибка расшифровки' }
-Get-FileHash "$local\registry.sqlite3" -Algorithm SHA256
-& 'C:\msys64\ucrt64\bin\sqlite3.exe' -readonly "$local\registry.sqlite3" 'PRAGMA integrity_check;'
+if (Test-Path "$local\backup.cms") { throw 'Архив уже существует' }
+Copy-Item "$transfer\backup.cms" $local
+$actual = (Get-FileHash "$local\backup.cms" -Algorithm SHA256).Hash
+$expected = (Read-Host 'SHA256 архива из SimpleDocker').Trim()
+if ($actual -ne $expected) { throw 'Контрольная сумма архива не совпадает' }
+$expectedDb = (Read-Host 'Проверенная SHA256 базы из раздела 9.2').Trim()
+$tar = "$env:SystemRoot\System32\tar.exe"
+$sqlite = 'C:\msys64\ucrt64\bin\sqlite3.exe'
+$db = "registry-before-network-$id.sqlite3"
+$snapshot = "network-before-$id"
+$temp = Join-Path $local ('verify-' + [guid]::NewGuid())
+New-Item -ItemType Directory $temp | Out-Null
+try {
+    & $openssl cms -decrypt -binary -inform DER -recip "$local\recipient.pem" -inkey "$local\private.pem" `
+        -in "$local\backup.cms" -out "$temp\backup.tar"
+    if ($LASTEXITCODE -ne 0) { throw 'Ошибка расшифровки' }
+    $entries = & $tar -tf "$temp\backup.tar"
+    if ($LASTEXITCODE -ne 0) { throw 'Ошибка чтения TAR' }
+    foreach ($name in @($db, "$snapshot/bot_config/config.json", "$snapshot/bot_config/.env")) {
+        if ($entries -notcontains $name) { throw "В архиве отсутствует $name" }
+    }
+    if (!($entries | Where-Object { $_ -like "$snapshot/adguard_vpn/.local/share/adguardvpn-cli/*" })) {
+        throw 'Не найден каталог данных авторизации VPN'
+    }
+    & $tar -xf "$temp\backup.tar" -C $temp $db
+    if ($LASTEXITCODE -ne 0) { throw 'Ошибка извлечения SQLite' }
+    if ((Get-FileHash "$temp\$db" -Algorithm SHA256).Hash -ne $expectedDb) { throw 'SHA256 SQLite не совпадает' }
+    $result = & $sqlite -batch -noheader -list -readonly "$temp\$db" 'PRAGMA integrity_check;'
+    if ($LASTEXITCODE -ne 0 -or @($result).Count -ne 1 -or $result -ne 'ok') { throw 'Проверка SQLite не пройдена' }
+    Write-Host 'BACKUP DECRYPTION OK; DATABASE SHA256 OK; INTEGRITY OK'
+}
+finally { Remove-Item $temp -Recurse -Force }
 ```
 
-Сверьте SHA-256 с исходной копией и результат `ok`. Перенесите проверенную копию в защищённое независимое хранилище (например, зашифрованный диск); только после этого удалите временные файлы обмена и ключи согласно политике хранения. Обычное удаление не гарантирует физического стирания. Для копии настроек `bot_config`, `adguard_vpn`, `samba` используйте защищённый архив с сохранением владельцев, прав и скрытых файлов либо полный образ PSSD. Не экспортируйте открытые секреты в SMB; перед файловым резервированием остановите соответствующие контейнеры. Восстановление копии выполняйте на остановленном экземпляре, в отдельном чистом каталоге без старых WAL/SHM, по процедуре из [руководства администратора](../../docs/administration.md).
+Сохраните `backup.cms`, `recipient.pem`, `private.pem` и пароль; не удаляйте исходные копии до приёмки. Обычное удаление временного открытого TAR не гарантирует физического стирания. Восстановление выполняйте на остановленных экземплярах в отдельные чистые каталоги, без старых WAL/SHM и сокетов, сохраняя владельцев, права и скрытые файлы. Полное восстановление с проверкой действующей авторизации и реестра требуется испытать отдельно. Для Samba аналогично сохраните её отдельный каталог настроек при остановленном сервисе либо используйте независимый образ PSSD. Не экспортируйте открытые секреты в SMB.
 
 ## 12. Диагностика и аварийное восстановление
 
@@ -959,14 +1052,16 @@ docker run --rm --pull never --network none --user 0:0 \
     chmod 700 /new
     cp -a /old/. /new/
     chmod 700 /new
-    diff -qr /old /new >/dev/null
+    # При наличии специальных файлов VPN используйте проверку SHA-256 и метаданных раздела 9.2.
+    # Обычный diff допустим только для каталогов без таких файлов.
+    if [ -z "$(find /old -type s -o -type p)" ]; then diff -qr /old /new >/dev/null; fi
     test -x /new/jk-vpn-start.sh
     sh -n /new/jk-vpn-start.sh
-    echo "COPY OK; DATA COMPARISON OK"
+    echo "COPY OK; при специальных файлах требуется проверка SHA-256 и метаданных"
   '
 ```
 
-Эта операция была успешно выполнена с сохранением авторизации. Далее используйте отдельную сеть и сценарии раздела 6, а не создание контейнера со старым именованным томом. `prepare-vpn.sh` добавляет новый сценарий, сохраняя прежний файл. При наличии уже развёрнутого бота приведите его конфигурацию к разделу 9, не перезаписывая актуальную базу. Если копия VPN отсутствует или не пригодна, требуется новая авторизация по разделу 6.2.
+До дальнейшего запуска при наличии сокетов или FIFO обязательно подтвердите совпадение SHA-256 обычных файлов и метаданных способом из раздела 9.2; сообщение COPY OK само по себе недостаточно. Перенос данных таким способом был проверен с сохранением авторизации. Далее используйте файловый транспорт и сценарии раздела 6, а не создание контейнера со старым именованным томом. `prepare-vpn.sh` добавляет новый сценарий, сохраняя прежний файл. При наличии уже развёрнутого бота приведите его конфигурацию к разделу 9, не перезаписывая актуальную базу. Если копия VPN отсутствует или не пригодна, требуется новая авторизация по разделу 6.2.
 
 ### 12.4. Ошибка `authorization denied by plugin opa-docker-authz`
 
@@ -980,10 +1075,25 @@ docker inspect --format '{{.Name}} restart={{.HostConfig.RestartPolicy.Name}} ne
 docker logs --tail 50 jk-verification-bot
 ```
 
-В старой схеме сообщение `cannot join network of a non running container` подтверждает отказ Docker присоединить бота к ещё не запущенному VPN. Код 255 сам по себе не доказывает причину. Если требуется временное восстановление старого экземпляра, дождитесь готовности VPN и выполните `docker start jk-verification-bot`; для постоянной работы используйте миграцию раздела 9. Изменение одной политики перезапуска не устраняет зависимость. В независимой схеме при сетевой ошибке процесс должен стартовать и фиксировать ожидание; иной `State.Error` требует отдельной диагностики.
+В старой схеме сообщение `cannot join network of a non running container` подтверждает отказ Docker присоединить бота к ещё не запущенному VPN. Код 255 сам по себе не доказывает причину. Если требуется временное восстановление старого экземпляра, дождитесь готовности VPN и выполните `docker start jk-verification-bot`; для постоянной работы используйте миграцию раздела 9. Изменение одной политики перезапуска не устраняет зависимость. В схеме с Unix-сокетом при сетевой ошибке процесс должен стартовать и фиксировать ожидание; иной `State.Error` требует отдельной диагностики.
 
 ### 12.6. Переустановка Docker — крайняя мера
 
 Только если восстановление без удаления невозможно и сохранён проверяемый независимый образ PSSD, согласованные копии SQLite, авторизация VPN, настройки бота и Samba, сведения о версиях/образах. Штатное удаление Docker выполняет удаление всего `mi_docker` (образы, метаданные, тома). Служебные данные вынесены в `jk_services`, но их резервирование всё равно обязательно.
 
 Через браузерный интерфейс остановите Docker, выберите штатное удаление и затем установку на существующий EXT4 **без форматирования**. При неожиданном запросе форматирования остановитесь. Установите SimpleDocker, при необходимости клиент Docker и пароль управления (раздел 2). Сверьте реальный DockerRootDir. Не копируйте старый `lib/docker` поверх новой установки. Импортируйте проверенные образы, восстановите только отдельные постоянные данные с сохранением прав, затем используйте разделы 3–8. Для имеющейся базы не запускайте приложение до её проверки, отключения автоисключения и сверки привязки к группе. Восстановление из полного образа и полная аварийная переустановка с актуальным комплектом сервисов требуют отдельного практического испытания.
+
+
+### 12.7. Диагностика файлового SOCKS5
+
+Если бот ожидает сеть, проверьте, что он работает с `network=none`, а VPN — с `network=bridge`. Сверьте исходный путь обоих подключений `/socket`, владельцев и права. Не подменяйте файл сокета обычным файлом и не монтируйте отдельно сам сокет: при перезапуске он создаётся заново, поэтому подключается каталог.
+
+```sh
+docker inspect --format '{{.Name}} network={{.HostConfig.NetworkMode}} {{json .Mounts}}' jk-verification-bot jk-adguard-vpn
+docker exec jk-adguard-vpn ls -ldn /socket /socket/socks5.sock
+docker exec jk-adguard-vpn sh -c 'grep -i ":0438 " /proc/net/tcp || true'
+docker logs --tail 50 jk-adguard-vpn
+docker logs --tail 50 jk-verification-bot
+```
+
+Для TCP 1080 ожидается `0100007F:0438` в состоянии `0A` (LISTEN), а не адрес внешнего интерфейса. Наличие сокета проверяйте вместе с фактическими запросами раздела 6.3. При отсутствии сокета проверяйте права каталога, наличие socat в образе и журнал сценария. Не создавайте его вручную. При неверном пароле проверьте согласованность двух файлов `socks5.auth` сравнением без вывода содержимого. Если VPN завис с живым процессом, штатный ручной `docker restart jk-adguard-vpn` допустим после фиксации диагностики; бот не должен требовать перезапуска или пересоздания. Постоянный автоматический контроль зависшего туннеля не реализован.

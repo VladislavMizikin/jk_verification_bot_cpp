@@ -76,6 +76,14 @@ Telegram::Telegram(std::string token, bool native_ca, std::string socks5_proxy, 
 {
     validate_socks5_proxy(socks5_proxy_);
     validate_socks5_auth(socks5_proxy_, socks5_auth_);
+    if (socks5_proxy_.starts_with("socks5h://localhost/"))
+    {
+        // Прокси AF_UNIX поддерживается с libcurl 7.84.0; без этой возможности
+        // не допускаем интерпретацию адреса как обычного TCP-прокси.
+        const auto* version = curl_version_info(CURLVERSION_NOW);
+        if (!version || version->version_num < 0x075400 || !(version->features & CURL_VERSION_UNIX_SOCKETS))
+            throw RuleError("socks5_proxy: требуется libcurl 7.84.0+ с поддержкой Unix-сокетов.");
+    }
 #if !defined(_WIN32) || !defined(CURLSSLOPT_NATIVE_CA)
     if (native_ca_)
         throw RuleError("--ca-native доступен только в Windows с поддержкой CURLSSLOPT_NATIVE_CA.");
@@ -184,7 +192,9 @@ J Telegram::call(std::string_view method, O args)
             stage = "DNS прокси";
             break;
         case CURLE_COULDNT_CONNECT:
-            stage = socks5_proxy_.empty() ? "TCP-соединение" : "TCP-соединение с прокси";
+            stage = socks5_proxy_.empty() ? "TCP-соединение" :
+                    (socks5_proxy_.starts_with("socks5h://localhost/") ?
+                        "соединение с Unix-сокетом прокси" : "TCP-соединение с прокси");
             break;
 #if LIBCURL_VERSION_NUM >= 0x074900
         case CURLE_PROXY:

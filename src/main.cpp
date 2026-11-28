@@ -170,6 +170,7 @@ int wmain(int argc, wchar_t** argv)
             << "\nТранспорт: " << (cfg.socks5_proxy.empty()
                                       ? "штатные настройки libcurl"
                                       : "обязательный SOCKS5, DNS на прокси")
+            << (cfg.socks5_proxy.starts_with("socks5h://localhost/") ? "; Unix-сокет" : "")
             << (auth.username.empty() ? "" : "; аутентификация SOCKS5")
             << "\nПроверка getMe...\n" << std::flush;
         J me;

@@ -50,12 +50,28 @@ void validate_socks5_proxy(const std::string& proxy)
 {
     if (proxy.empty())
         return;
-    // Только SOCKS5 с удалённым DNS. Не допускаем пароли, URL-пути и другие схемы.
-    static const std::regex format(R"(socks5h://([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([0-9]{1,5}))");
+    // Только SOCKS5 с удалённым DNS. Для AF_UNIX принимаем абсолютный
+    // файловый путь без URL-кодирования, пустых и относительных компонентов.
+    static const std::regex tcp(R"(socks5h://([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([0-9]{1,5}))");
     std::smatch match;
-    if (!std::regex_match(proxy, match, format) || std::stoi(match[2].str()) < 1 ||
-        std::stoi(match[2].str()) > 65535)
-        throw RuleError("socks5_proxy: требуется socks5h://HOST:PORT (порт 1–65535, без учётных данных).");
+    if (std::regex_match(proxy, match, tcp) && std::stoi(match[2].str()) >= 1 &&
+        std::stoi(match[2].str()) <= 65535)
+        return;
+    constexpr std::string_view prefix = "socks5h://localhost";
+    static const std::regex path_format(R"((/[A-Za-z0-9_.~-]+)+)");
+    if (proxy.starts_with(prefix))
+    {
+        const auto path = proxy.substr(prefix.size());
+        // Linux sockaddr_un.sun_path: 108 байт, включая завершающий ноль.
+        if (path.size() <= 107 && std::regex_match(path, path_format))
+        {
+            const auto parts = split(path, '/');
+            if (std::none_of(parts.begin(), parts.end(), [](const auto& part)
+                { return part == "." || part == ".."; }))
+                return;
+        }
+    }
+    throw RuleError("socks5_proxy: требуется socks5h://HOST:PORT или socks5h://localhost/абсолютный-путь (без учётных данных).");
 }
 
 void validate_socks5_auth(const std::string& proxy, const Socks5Auth& auth)

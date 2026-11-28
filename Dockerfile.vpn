@@ -1,0 +1,10 @@
+# Производный образ AdGuard VPN с посредником Unix-сокета.
+# Автор: Мизикин Владислав. Дата: 28.11.2026.
+ARG VPN_BASE=adguard/adguardvpn-cli:1.7.12-release
+FROM ${VPN_BASE}
+USER 0:0
+# Установка выполняется при сборке, а не при запуске маршрутизатора.
+RUN apk add --no-cache socat \
+    && test -x /opt/adguardvpn_cli/adguardvpn-cli \
+    && socat -V
+# Сценарий эксплуатации и секреты подключаются с PSSD; VOLUME не объявляется.

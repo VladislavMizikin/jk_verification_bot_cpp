@@ -2,7 +2,7 @@
  * @file socks5_transport.cpp
  * @brief Автономная проверка маршрута libcurl через локальную имитацию SOCKS5.
  *
- * Проверяем доменное имя, RFC 1929, отказ при неверном пароле и отсутствие обхода NO_PROXY.
+ * Проверяем TCP и (Linux) AF_UNIX, доменное имя, RFC 1929, отказ и отсутствие обхода NO_PROXY.
  * Имитация намеренно отклоняет CONNECT до TLS: настоящий токен не используется.
  *
  * @author Мизикин Владислав
@@ -11,11 +11,16 @@
 
 #include "telegram.hpp"
 #include <boost/asio.hpp>
+#include <curl/curl.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <iostream>
 #include <thread>
+#include <type_traits>
+#ifdef __linux__
+#include <cstdlib>
+#endif
 
 namespace
 {
@@ -25,11 +30,12 @@ using Error = boost::system::error_code;
 using namespace std::chrono_literals;
 
 /// @brief Ограниченный по времени сервер SOCKS5; проверяет только один запрос CONNECT.
+template <class Protocol>
 class TestProxy
 {
     asio::io_context io_;
-    tcp::acceptor acceptor_{io_, {asio::ip::address_v4::loopback(), 0}};
-    tcp::socket socket_{io_};
+    typename Protocol::acceptor acceptor_;
+    typename Protocol::socket socket_{io_};
     asio::steady_timer timer_{io_};
     std::array<unsigned char, 512> buf_{};
     // Ответы без аутентификации и с отказом CONNECT, соответственно.
@@ -133,12 +139,16 @@ class TestProxy
 
 public:
     /// @brief Выбрать проверку без аутентификации либо обязательный RFC 1929.
-    explicit TestProxy(bool auth) : auth_required_(auth) { greeting_[1] = auth ? 2 : 0; }
+    TestProxy(bool auth, const typename Protocol::endpoint& endpoint)
+        : acceptor_(io_, endpoint), auth_required_(auth) { greeting_[1] = auth ? 2 : 0; }
 
     /// @brief Адрес локального имитатора с назначенным ОС свободным портом.
     std::string address() const
     {
-        return "socks5h://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port());
+        if constexpr (std::is_same_v<Protocol, tcp>)
+            return "socks5h://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port());
+        else
+            return "socks5h://localhost" + acceptor_.local_endpoint().path();
     }
 
     /// @brief Запустить один обмен; таймер не допускает зависания при регрессии маршрута.
@@ -165,6 +175,36 @@ public:
     bool auth_seen() const { return auth_seen_; }
     bool auth_ok() const { return auth_ok_; }
 };
+/// @brief Повторить одинаковые проверки для обоих способов доступа к прокси.
+template <class Protocol, class Endpoint>
+void test_transport(Endpoint endpoint)
+{
+    for (int scenario = 0; scenario < 3; ++scenario)
+    {
+        TestProxy<Protocol> proxy(scenario != 0, endpoint(scenario));
+        jk::Socks5Auth auth;
+        if (scenario != 0)
+            auth = {"proxy-test", scenario == 1 ? "secret-test-123" : "wrong-test-password"};
+        jk::Telegram api("0:invalid", false, proxy.address(), auth);
+        std::jthread server([&proxy] { proxy.serve(); });
+        bool rejected = false;
+        try
+        {
+            api.call("getMe");
+        }
+        catch (const jk::ApiError& e)
+        {
+            const std::string diagnostic(e.what());
+            rejected = e.transport != 0 && e.http == 0 && e.api == 0 &&
+                       diagnostic.find("0:invalid") == std::string::npos &&
+                       (auth.password.empty() || diagnostic.find(auth.password) == std::string::npos);
+        }
+        server.join();
+        if (!rejected || proxy.matched() != (scenario != 2) ||
+            proxy.auth_seen() != (scenario != 0) || proxy.auth_ok() != (scenario == 1))
+            throw std::runtime_error("Не подтверждены маршрут SOCKS5, аутентификация или отказ без обхода.");
+    }
+}
 } // namespace
 
 /// @brief Проверить фактический обмен через SOCKS5 при NO_PROXY=* и отказах прокси.
@@ -172,32 +212,31 @@ int main()
 {
     try
     {
-        // Все случаи заканчиваются отказом до TLS. Секреты и токен условные.
-        for (int scenario = 0; scenario < 3; ++scenario)
+        // Все запросы намеренно отклоняются до TLS; токен и пароль условные.
+        test_transport<tcp>([](int) { return tcp::endpoint(asio::ip::address_v4::loopback(), 0); });
+#ifdef __linux__
+        // Отдельный каталог защищает от коллизий параллельных тестов и старых сокетов.
+        char pattern[] = "/tmp/jk-socks5-test-XXXXXX";
+        const char* name = mkdtemp(pattern);
+        if (!name)
+            throw std::runtime_error("Не удалось создать каталог испытания AF_UNIX.");
+        const std::filesystem::path dir(name);
+        struct Cleanup
         {
-            TestProxy proxy(scenario != 0);
-            jk::Socks5Auth auth;
-            if (scenario != 0)
-                auth = {"proxy-test", scenario == 1 ? "secret-test-123" : "wrong-test-password"};
-            jk::Telegram api("0:invalid", false, proxy.address(), auth);
-            std::jthread server([&proxy] { proxy.serve(); });
-            bool rejected = false;
-            try
-            {
-                api.call("getMe");
-            }
-            catch (const jk::ApiError& e)
-            {
-                const std::string diagnostic(e.what());
-                rejected = e.transport != 0 && e.http == 0 && e.api == 0 &&
-                           diagnostic.find("0:invalid") == std::string::npos &&
-                           (auth.password.empty() || diagnostic.find(auth.password) == std::string::npos);
-            }
-            server.join();
-            if (!rejected || proxy.matched() != (scenario != 2) ||
-                proxy.auth_seen() != (scenario != 0) || proxy.auth_ok() != (scenario == 1))
-                throw std::runtime_error("Не подтверждены маршрут SOCKS5, аутентификация или отказ без обхода.");
-        }
+            std::filesystem::path dir;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+        } cleanup{dir};
+        using Local = asio::local::stream_protocol;
+        test_transport<Local>([&](int scenario) { return Local::endpoint((dir / (std::to_string(scenario) + ".sock")).string()); });
+        // Отсутствующий слушатель не приводит к попытке прямого HTTPS.
+        jk::Telegram api("0:invalid", false, "socks5h://localhost" + (dir / "missing.sock").string());
+        bool rejected = false;
+        try { api.call("getMe"); }
+        catch (const jk::ApiError& e) { rejected = e.transport == CURLE_COULDNT_CONNECT && e.http == 0 && e.api == 0; }
+        if (!rejected)
+            throw std::runtime_error("Не подтверждён отказ при отсутствии Unix-сокета.");
+        std::cout << "SOCKS5 через AF_UNIX: обмен и отсутствие слушателя проверены.\n";
+#endif
         std::cout << "SOCKS5: DNS на прокси, NO_PROXY не обходит маршрут; RFC 1929 и отказ проверены.\n";
     }
     catch (const std::exception& e)

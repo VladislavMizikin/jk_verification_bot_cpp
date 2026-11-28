@@ -7,5 +7,5 @@
   "policy_url": "",
   "tick_seconds": 30,
   "native_ca": false,
-  "socks5_proxy": "socks5h://172.30.42.2:1080"
+  "socks5_proxy": "socks5h://localhost/socket/socks5.sock"
 }

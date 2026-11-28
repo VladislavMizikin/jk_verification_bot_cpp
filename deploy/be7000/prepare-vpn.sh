@@ -7,6 +7,15 @@ root=/mnt/usb-49833cde/jk_services
 image=${JK_BOT_IMAGE:?Укажите тег импортированного образа бота с OpenSSL}
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/arm64 ]
+# Проверяем, что действующие контейнеры не используют изменяемые данные.
+for name in jk-adguard-vpn jk-verification-bot; do
+    if docker container inspect "$name" >/dev/null 2>&1; then
+        [ "$(docker inspect --format '{{.State.Status}}' "$name")" = exited ] || {
+            echo "Остановите $name перед подготовкой." >&2; exit 1;
+        }
+    fi
+done
+sh "$base/prepare-network.sh" create
 # VPN и бот используют один пароль, но каждый контейнер получает только свой каталог.
 docker run --rm -i --pull never --network none --user 0:0 --read-only \
     --mount "type=bind,source=$root,target=/services" \
@@ -22,7 +31,7 @@ docker run --rm -i --pull never --network none --user 0:0 --read-only \
     test -d "$vpn"
     a="$vpn/socks5.auth"
     b="$bot/socks5.auth"
-    script="$vpn/jk-vpn-start-network.sh"
+    script="$vpn/jk-vpn-start-socket.sh"
     for p in "$a" "$b" "$script"; do test ! -L "$p"; done
     stage=$(mktemp -d /services/.vpn-prepare.XXXXXX)
     trap "rm -rf -- \"$stage\"" EXIT
@@ -49,6 +58,9 @@ docker run --rm -i --pull never --network none --user 0:0 --read-only \
         install -m 600 -o 10001 -g 10001 "$stage/auth" "$b"
     fi
     if [ ! -e "$script" ]; then install -m 700 -o 0 -g 0 "$stage/start.sh" "$script"; fi
+    [ "$(stat -c "%u:%g:%a" "$a")" = 0:0:600 ]
+    [ "$(stat -c "%u:%g:%a" "$b")" = 10001:10001:600 ]
+    [ "$(stat -c "%u:%g:%a" "$script")" = 0:0:700 ]
     echo "VPN SCRIPT AND AUTH OK"
     ls -ln "$a" "$b" "$script"
 ' < "$base/vpn-start.sh"

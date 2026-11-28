@@ -43,8 +43,8 @@ struct Config
  */
 std::filesystem::path local_config_path();
 /**
- * @brief Проверить адрес прокси socks5h://HOST:PORT либо пустую строку.
- * @throws RuleError При неверном формате, порте или наличии учётных данных в адресе.
+ * @brief Проверить адрес SOCKS5: HOST:PORT, localhost/абсолютный-путь AF_UNIX или пустую строку.
+ * @throws RuleError При неверном формате, порте, пути или наличии учётных данных в адресе.
  */
 void validate_socks5_proxy(const std::string& proxy);
 /// @brief Учётные данные SOCKS5; пустая пара означает прокси без аутентификации.

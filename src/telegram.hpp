@@ -61,7 +61,7 @@ public:
      * @brief Инициализировать libcurl и проверить формат токена.
      * @param token Секрет BotFather.
      * @param native_ca Разрешить системное хранилище CA Windows; на неподдерживаемой платформе — отказ.
-     * @param socks5_proxy Адрес socks5h://HOST:PORT без пароля; пустой сохраняет штатный выбор libcurl.
+     * @param socks5_proxy Адрес SOCKS5 через TCP или файловый Unix-сокет без пароля; пустой сохраняет штатный выбор libcurl.
      * @param auth Необязательная пара учётных данных SOCKS5.
      */
     explicit Telegram(std::string token, bool native_ca = false, std::string socks5_proxy = {},

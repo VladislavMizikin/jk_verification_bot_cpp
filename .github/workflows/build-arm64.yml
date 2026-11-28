@@ -1,9 +1,15 @@
-# Сборка контейнерного образа для Linux ARM64.
+# Сборка контейнерных образов для Linux ARM64.
 # Автор: Мизикин Владислав. Дата: 28.11.2026.
 name: Сборка ARM64
 
 on:
   workflow_dispatch:
+    inputs:
+      vpn_base:
+        description: 'Базовый образ AdGuard VPN (версия или digest из проверенной установки)'
+        required: true
+        default: 'adguard/adguardvpn-cli:1.7.12-release'
+        type: string
 
 permissions:
   contents: read
@@ -65,19 +71,52 @@ jobs:
           # Проверка запуска бинарника и загрузки библиотек без сети, токена и реестра.
           docker run --rm --pull never --network none --read-only "$JK_BOT_IMAGE" --help
 
+      - name: Сборка и проверка образа VPN с socat
+        env:
+          VPN_BASE: ${{ inputs.vpn_base }}
+        run: |
+          set -euo pipefail
+          # Разрешены только официальные версии и digest, а не произвольные репозитории.
+          [[ "$VPN_BASE" =~ ^adguard/adguardvpn-cli:([0-9]+\.[0-9]+\.[0-9]+-release)$ ||
+             "$VPN_BASE" =~ ^adguard/adguardvpn-cli@sha256:[0-9a-f]{64}$ ]]
+          docker pull --platform linux/arm64 "$VPN_BASE"
+          base_id=$(docker image inspect --format '{{.Id}}' "$VPN_BASE")
+          base_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$VPN_BASE")
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$VPN_BASE")" = linux/arm64
+          vpn="jk-adguard-vpn:sha-${GITHUB_SHA:0:12}-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          docker buildx build --builder jk-arm64 \
+            --file Dockerfile.vpn --build-arg "VPN_BASE=$base_digest" \
+            --platform linux/arm64 --pull --provenance=false --sbom=false \
+            --progress=plain --tag "$vpn" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.base.digest=$base_digest" \
+            --label "org.opencontainers.image.base.id=$base_id" \
+            --output type=docker,dest=dist/jk-vpn-arm64.tar,oci-mediatypes=false,compression=gzip .
+          tar -xOf dist/jk-vpn-arm64.tar manifest.json | \
+            jq -e --arg image "$vpn" 'length == 1 and (.[0].RepoTags == [$image] or .[0].RepoTags == ["docker.io/library/" + $image])' >/dev/null
+          docker load --input dist/jk-vpn-arm64.tar
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$vpn")" = linux/arm64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.base.id"}}' "$vpn")" = "$base_id"
+          docker run --rm --pull never --network none --entrypoint /bin/sh "$vpn" \
+            -c 'test -x /opt/adguardvpn_cli/adguardvpn-cli && socat -V'
+          printf 'JK_VPN_IMAGE=%s\nVPN_BASE_ID=%s\nVPN_BASE_DIGEST=%s\n' "$vpn" "$base_id" "$base_digest" >> "$GITHUB_ENV"
+
       - name: Контрольная сумма и сведения о сборке
         run: |
           set -euo pipefail
           cd dist
           sha256sum jk-bot-arm64.tar > jk-bot-arm64.tar.sha256
           sha256sum -c jk-bot-arm64.tar.sha256
+          sha256sum jk-vpn-arm64.tar > jk-vpn-arm64.tar.sha256
+          sha256sum -c jk-vpn-arm64.tar.sha256
           image_id=$(docker image inspect --format '{{.Id}}' "$JK_BOT_IMAGE")
-          printf 'image=%s\ncommit=%s\nplatform=linux/arm64\nimage_id=%s\n' \
-            "$JK_BOT_IMAGE" "$GITHUB_SHA" "$image_id" > image-info.txt
-          cat image-info.txt jk-bot-arm64.tar.sha256
+          vpn_id=$(docker image inspect --format '{{.Id}}' "$JK_VPN_IMAGE")
+          printf 'image=%s\ncommit=%s\nplatform=linux/arm64\nimage_id=%s\nvpn_image=%s\nvpn_image_id=%s\nvpn_base_id=%s\nvpn_base_digest=%s\n' \
+            "$JK_BOT_IMAGE" "$GITHUB_SHA" "$image_id" "$JK_VPN_IMAGE" "$vpn_id" "$VPN_BASE_ID" "$VPN_BASE_DIGEST" > image-info.txt
+          cat image-info.txt jk-bot-arm64.tar.sha256 jk-vpn-arm64.tar.sha256
           {
-            printf '### Образ Linux ARM64\n\n```text\n'
-            cat image-info.txt jk-bot-arm64.tar.sha256
+            printf '### Образы Linux ARM64\n\n```text\n'
+            cat image-info.txt jk-bot-arm64.tar.sha256 jk-vpn-arm64.tar.sha256
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -88,6 +127,8 @@ jobs:
           path: |
             dist/jk-bot-arm64.tar
             dist/jk-bot-arm64.tar.sha256
+            dist/jk-vpn-arm64.tar
+            dist/jk-vpn-arm64.tar.sha256
             dist/image-info.txt
           if-no-files-found: error
           retention-days: 7

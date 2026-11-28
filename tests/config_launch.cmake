@@ -62,7 +62,10 @@ expect_error("База ещё не создана" "${root}/local" "${home}" "${
 foreach(proxy IN ITEMS [=[null]=] [=[true]=] [=[123]=] [=["http://127.0.0.1:1080"]=]
         [=["socks5://127.0.0.1:1080"]=] [=["socks5h://127.0.0.1:0"]=]
         [=["socks5h://127.0.0.1:65536"]=] [=["socks5h://user:secret@localhost:1080"]=]
-        [=["socks5h://localhost:1080/path"]=])
+        [=["socks5h://localhost:1080/path"]=] [=["socks5h://other/socket/proxy.sock"]=]
+        [=["socks5h://localhost/"]=] [=["socks5h://localhost/socket/../proxy.sock"]=]
+        [=["socks5h://localhost/socket/./proxy.sock"]=] [=["socks5h://localhost//proxy.sock"]=]
+        [=["socks5h://localhost/socket/proxy.sock?x=1"]=] [=["socks5h://localhost/socket/%2e%2e/proxy.sock"]=])
     string(JSON cfg SET "${valid}" socks5_proxy "${proxy}")
     file(WRITE "${local}/config.json" "${cfg}")
     expect_error("socks5_proxy" "${root}/local" "${home}" "${root}/local"
@@ -76,6 +79,14 @@ string(JSON cfg SET "${valid}" socks5_proxy [=[""]=])
 file(WRITE "${local}/config.json" "${cfg}")
 expect_error("--require-socks5: задайте socks5_proxy" "${root}/local" "${home}" "${root}/local"
              --local-config --require-socks5 --check)
+
+string(REPEAT "a" 107 too_long)
+string(JSON cfg SET "${valid}" socks5_proxy "\"socks5h://localhost/${too_long}\"")
+file(WRITE "${local}/config.json" "${cfg}")
+expect_error("socks5_proxy" "${root}/local" "${home}" "${root}/local" --local-config --check)
+string(JSON cfg SET "${valid}" socks5_proxy [=["socks5h://localhost/socket/socks5.sock"]=])
+file(WRITE "${local}/config.json" "${cfg}")
+expect_error("TELEGRAM_BOT_TOKEN" "${root}/local" "${home}" "${root}/local" --local-config --require-socks5 --check)
 
 # Секрет прокси читается отдельно, не выводится и не требуется для резервирования.
 string(JSON cfg SET "${valid}" socks5_proxy [=["socks5h://127.0.0.1:1080"]=])

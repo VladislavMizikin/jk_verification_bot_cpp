@@ -1,6 +1,7 @@
 # В контекст сборки входят только необходимые исходники и тесты.
 **
 !Dockerfile
+!Dockerfile.vpn
 !CMakeLists.txt
 !src/
 !src/**

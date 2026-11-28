@@ -17,17 +17,20 @@ sh "$base/prepare-network.sh" check
 # Проверяем наличие аутентификации, не выводя секреты. Bind mount не создаёт пропавшие каталоги.
 docker run --rm --pull never --network none --read-only \
     --mount "type=bind,source=$root/bot_config,target=/config,readonly" \
-    --entrypoint /bin/sh "$image" -c 'test -s /config/config.json && test -s /config/.env && test -s /config/socks5.auth'
+    --entrypoint /bin/sh "$image" -c 'test -s /config/config.json && test -s /config/.env && test -s /config/socks5.auth &&
+        grep -Eq "\"socks5_proxy\"[[:space:]]*:[[:space:]]*\"socks5h://localhost/socket/socks5[.]sock\"" /config/config.json'
 if [ "$mode" = check ]; then
-    docker run --rm --pull never --init --network jk-net --read-only --security-opt no-new-privileges \
+    docker run --rm --pull never --init --network none --read-only --security-opt no-new-privileges \
+        --mount "type=bind,source=$root/proxy_socket,target=/socket,readonly" \
         --mount "type=bind,source=$root/bot_config,target=/config,readonly" \
         --mount "type=bind,source=$root/bot_data,target=/data,readonly" \
         "$image" --check
 else
     # Перед запуском проверить тестовую группу, отсутствие второго экземпляра, режим исключения и часы.
     docker run -d --name jk-verification-bot --pull never --init --restart unless-stopped \
-        --network jk-net --read-only --security-opt no-new-privileges --stop-timeout 60 \
+        --network none --read-only --security-opt no-new-privileges --stop-timeout 60 \
         --log-driver json-file --log-opt max-size=5m --log-opt max-file=3 \
+        --mount "type=bind,source=$root/proxy_socket,target=/socket,readonly" \
         --mount "type=bind,source=$root/bot_config,target=/config,readonly" \
         --mount "type=bind,source=$root/bot_data,target=/data" \
         "$image"
