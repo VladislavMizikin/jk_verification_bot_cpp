@@ -12,3 +12,4 @@
 **/*.sqlite3*
 **/participants*.json
 **/participants*.txt
+**/socks5.auth

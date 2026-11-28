@@ -15,7 +15,7 @@ RUN --network=none ctest --test-dir /build --output-on-failure
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates passwd libstdc++6 libsqlite3-0 libssl3t64 libcurl4t64 \
+    ca-certificates openssl passwd libstdc++6 libsqlite3-0 libssl3t64 libcurl4t64 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 jkbot \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin jkbot \

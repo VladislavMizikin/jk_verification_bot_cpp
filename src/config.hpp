@@ -47,6 +47,23 @@ std::filesystem::path local_config_path();
  * @throws RuleError При неверном формате, порте или наличии учётных данных в адресе.
  */
 void validate_socks5_proxy(const std::string& proxy);
+/// @brief Учётные данные SOCKS5; пустая пара означает прокси без аутентификации.
+struct Socks5Auth
+{
+    std::string username, password;
+};
+/**
+ * @brief Проверить пару учётных данных отдельно от адреса прокси.
+ * @throws RuleError Если задана неполная пара, недопустимые символы или нет адреса прокси.
+ */
+void validate_socks5_auth(const std::string& proxy, const Socks5Auth& auth);
+/**
+ * @brief Прочитать необязательный socks5.auth рядом с конфигурацией.
+ * @return Имя пользователя и пароль (две отдельные строки); при отсутствии файла — пустая пара.
+ * @throws RuleError Если существующий файл пуст или имеет неверный формат.
+ * Секреты не входят в JSON, URL и сообщения диагностики.
+ */
+Socks5Auth load_socks5_auth(const std::filesystem::path& file, const std::string& proxy);
 /**
  * @brief Прочитать JSON, проверить параметры и вычислить путь данных.
  * @param file Путь к конфигурации.

@@ -71,10 +71,11 @@ static size_t receive(char* p, size_t s, size_t n, void* dst)
     }
 }
 
-Telegram::Telegram(std::string token, bool native_ca, std::string socks5_proxy)
-    : native_ca_(native_ca), socks5_proxy_(std::move(socks5_proxy))
+Telegram::Telegram(std::string token, bool native_ca, std::string socks5_proxy, Socks5Auth auth)
+    : native_ca_(native_ca), socks5_proxy_(std::move(socks5_proxy)), socks5_auth_(std::move(auth))
 {
     validate_socks5_proxy(socks5_proxy_);
+    validate_socks5_auth(socks5_proxy_, socks5_auth_);
 #if !defined(_WIN32) || !defined(CURLSSLOPT_NATIVE_CA)
     if (native_ca_)
         throw RuleError("--ca-native доступен только в Windows с поддержкой CURLSSLOPT_NATIVE_CA.");
@@ -137,6 +138,13 @@ J Telegram::call(std::string_view method, O args)
         option(CURLOPT_PROXY, socks5_proxy_.c_str());
         option(CURLOPT_PROXYTYPE, static_cast<long>(CURLPROXY_SOCKS5_HOSTNAME));
         option(CURLOPT_NOPROXY, "");
+        if (!socks5_auth_.username.empty())
+        {
+            // RFC 1929: передаём поля отдельно, не формируя URL с паролем.
+            option(CURLOPT_SOCKS5_AUTH, static_cast<long>(CURLAUTH_BASIC));
+            option(CURLOPT_PROXYUSERNAME, socks5_auth_.username.c_str());
+            option(CURLOPT_PROXYPASSWORD, socks5_auth_.password.c_str());
+        }
     }
     option(CURLOPT_HTTPHEADER, headers.get());
     option(CURLOPT_POST, 1L);

@@ -31,6 +31,43 @@ void stop(int)
 {
     running = 0;
 }
+/**
+ * @brief Дождаться доступности сети в постоянном контейнерном режиме.
+ * @return false при запросе остановки; ошибки настройки и окончательные отказы API не скрываются.
+ * Диагностические и разовые режимы сохраняют однократное выполнение. При отказе
+ * проверки группы выключаем исключение и сбрасываем ожидающее подтверждение.
+ */
+template <class Action>
+bool startup_network(Action action, bool wait, bool& degraded, jk::Store* store = nullptr)
+{
+    while (running)
+    {
+        try
+        {
+            action();
+            return running != 0;
+        }
+        catch (const jk::ApiError& e)
+        {
+            if (!wait)
+                throw;
+            degraded = true;
+            if (store)
+            {
+                store->set("enforce", 0);
+                store->set("arm_until", 0);
+            }
+            // 401/403 и другие окончательные ответы не маскируем ожиданием готовности VPN.
+            if (!e.transport && e.http != 429 && e.api != 429 && !(e.http >= 500 && e.http < 600))
+                throw;
+            const auto delay = std::clamp(e.retry_after, 5, 60);
+            std::cerr << e.what() << "; ожидание готовности сети, повтор через " << delay << " с.\n";
+            for (int i = 0; running && i < delay; ++i)
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+    }
+    return false;
+}
 } // namespace
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv)
@@ -123,7 +160,9 @@ int wmain(int argc, wchar_t** argv)
         // Контейнерный запуск запрещён без явно заданного прокси; проверка до getMe и токена.
         if (require_socks5 && cfg.socks5_proxy.empty())
             throw RuleError("--require-socks5: задайте socks5_proxy в конфигурации.");
-        Telegram api(get_token(config), native_ca, cfg.socks5_proxy);
+        const auto auth = load_socks5_auth(config, cfg.socks5_proxy);
+        Telegram api(get_token(config), native_ca, cfg.socks5_proxy, auth);
+        const bool wait_network = mode == "run" && require_socks5;
         std::cout << "libcurl " << Telegram::backend()
             << "\nCA: " << (native_ca
                                 ? "штатное хранилище libcurl + Windows ROOT/CA"
@@ -131,8 +170,12 @@ int wmain(int argc, wchar_t** argv)
             << "\nТранспорт: " << (cfg.socks5_proxy.empty()
                                       ? "штатные настройки libcurl"
                                       : "обязательный SOCKS5, DNS на прокси")
+            << (auth.username.empty() ? "" : "; аутентификация SOCKS5")
             << "\nПроверка getMe...\n" << std::flush;
-        auto me = api.call("getMe");
+        J me;
+        bool startup_degraded = false;
+        if (!startup_network([&] { me = api.call("getMe"); }, wait_network, startup_degraded))
+            return 0;
         if (!b(me, "is_bot") || n(me, "id") <= 0 || text(me, "username").empty())
             throw std::runtime_error("getMe: некорректный результат.");
         std::cout << "API OK. Бот @" << text(me, "username") << "; ID " << n(me, "id") << "\n" << std::flush;
@@ -153,7 +196,14 @@ int wmain(int argc, wchar_t** argv)
         }
         Store s(cfg.data_dir / "registry_cpp.sqlite3");
         Bot bot(cfg, api, s, me);
-        bot.validate_group();
+        // После сетевого сбоя до открытия реестра не возобновляем ранее разрешённое исключение.
+        if (startup_degraded)
+        {
+            s.set("enforce", 0);
+            s.set("arm_until", 0);
+        }
+        if (!startup_network([&] { bot.validate_group(); }, wait_network, startup_degraded, &s))
+            return 0;
         bot.check_poll_gap();
         if (mode == "import" || mode == "import-ids")
         {
@@ -205,7 +255,8 @@ int wmain(int argc, wchar_t** argv)
                 std::cerr << e.what() << '\n';
                 s.set("enforce", 0);
                 s.set("arm_until", 0);
-                std::this_thread::sleep_for(std::chrono::seconds(std::clamp(e.retry_after, 3, 60)));
+                for (int i = 0; running && i < std::clamp(e.retry_after, 3, 60); ++i)
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
             }
             catch (...)
             {

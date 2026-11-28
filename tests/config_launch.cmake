@@ -77,6 +77,23 @@ file(WRITE "${local}/config.json" "${cfg}")
 expect_error("--require-socks5: задайте socks5_proxy" "${root}/local" "${home}" "${root}/local"
              --local-config --require-socks5 --check)
 
+# Секрет прокси читается отдельно, не выводится и не требуется для резервирования.
+string(JSON cfg SET "${valid}" socks5_proxy [=["socks5h://127.0.0.1:1080"]=])
+file(WRITE "${local}/config.json" "${cfg}")
+foreach(auth IN ITEMS "" "user\n" "user\n\n" "user\npass\nthird\n" "user\nwrong password\n")
+    file(WRITE "${local}/socks5.auth" "${auth}")
+    expect_error("socks5.auth" "${root}/local" "${home}" "${root}/local"
+                 --local-config --require-socks5 --check)
+endforeach()
+file(WRITE "${local}/socks5.auth" "proxy-test\r\nsecret-test\r\n")
+expect_error("TELEGRAM_BOT_TOKEN" "${root}/local" "${home}" "${root}/local"
+             --local-config --require-socks5 --check)
+file(WRITE "${local}/config.json" "${valid}")
+expect_error("socks5.auth" "${root}/local" "${home}" "${root}/local" --local-config --check)
+expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"
+             --local-config --backup "${backup}")
+file(REMOVE "${local}/socks5.auth")
+
 # Прежний способ запуска и относительный config.json остаются доступными.
 expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"
              --config "${work}/config.json" --backup "${backup}")

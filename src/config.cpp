@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <regex>
+#include <sstream>
 
 namespace jk
 {
@@ -55,6 +56,41 @@ void validate_socks5_proxy(const std::string& proxy)
     if (!std::regex_match(proxy, match, format) || std::stoi(match[2].str()) < 1 ||
         std::stoi(match[2].str()) > 65535)
         throw RuleError("socks5_proxy: требуется socks5h://HOST:PORT (порт 1–65535, без учётных данных).");
+}
+
+void validate_socks5_auth(const std::string& proxy, const Socks5Auth& auth)
+{
+    if (auth.username.empty() && auth.password.empty())
+        return;
+    // Ограничиваем переносимый алфавит, длину полей RFC 1929 и исключаем URL/управляющие символы.
+    static const std::regex field("[A-Za-z0-9_.~-]{1,255}");
+    if (proxy.empty() || !std::regex_match(auth.username, field) || !std::regex_match(auth.password, field))
+        throw RuleError("socks5.auth: требуются адрес прокси, имя и пароль допустимого формата.");
+}
+
+Socks5Auth load_socks5_auth(const std::filesystem::path& file, const std::string& proxy)
+{
+    auto path = std::filesystem::absolute(file).parent_path() / "socks5.auth";
+    // Не заменяем ошибочный существующий файл неаутентифицированным подключением.
+    if (!std::filesystem::exists(path) && !std::filesystem::is_symlink(path))
+        return {};
+    if (std::filesystem::is_symlink(path) || !std::filesystem::is_regular_file(path) ||
+        std::filesystem::file_size(path) > 514)
+        throw RuleError("socks5.auth: ожидается обычный файл допустимого размера.");
+    std::istringstream stream(read_text(path));
+    Socks5Auth auth;
+    std::string extra;
+    if (!std::getline(stream, auth.username) || !std::getline(stream, auth.password) ||
+        std::getline(stream, extra))
+        throw RuleError("socks5.auth: ожидаются ровно две строки (имя и пароль).");
+    // Поддерживаем LF и CRLF, не удаляя остальные символы секрета.
+    for (auto* value : {&auth.username, &auth.password})
+        if (!value->empty() && value->back() == '\r')
+            value->pop_back();
+    if (auth.username.empty() || auth.password.empty())
+        throw RuleError("socks5.auth: имя и пароль не должны быть пустыми.");
+    validate_socks5_auth(proxy, auth);
+    return auth;
 }
 
 Config load_config(const std::filesystem::path& file)

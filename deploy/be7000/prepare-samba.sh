@@ -24,8 +24,10 @@ docker run --rm -it --pull never --network none --user 0:0 \
     test -d /disk/jk_services/samba
     cd /disk/jk_services/samba
     # Не перезаписываем ни существующую конфигурацию, ни пароль.
-    test ! -e config.yml && test ! -L config.yml
-    test ! -e share.password && test ! -L share.password
+    test ! -e config.yml
+    test ! -L config.yml
+    test ! -e share.password
+    test ! -L share.password
     printf "Новый уникальный пароль Samba (не пароль роутера): "
     trap "stty echo" EXIT HUP INT TERM
     stty -echo

@@ -12,7 +12,7 @@
 
 #pragma once
 
-#include "json.hpp"
+#include "config.hpp"
 
 namespace jk
 {
@@ -52,6 +52,8 @@ class Telegram final : public Api
     bool native_ca_{};
     /// @brief Явный адрес SOCKS5 с удалённым разрешением DNS; не допускает обхода прокси.
     std::string socks5_proxy_;
+    /// @brief Секреты прокси; не включаются в URL и диагностику.
+    Socks5Auth socks5_auth_;
 
 public:
     // Системное хранилище Windows подключается только по явному запросу.
@@ -60,8 +62,10 @@ public:
      * @param token Секрет BotFather.
      * @param native_ca Разрешить системное хранилище CA Windows; на неподдерживаемой платформе — отказ.
      * @param socks5_proxy Адрес socks5h://HOST:PORT без пароля; пустой сохраняет штатный выбор libcurl.
+     * @param auth Необязательная пара учётных данных SOCKS5.
      */
-    explicit Telegram(std::string token, bool native_ca = false, std::string socks5_proxy = {});
+    explicit Telegram(std::string token, bool native_ca = false, std::string socks5_proxy = {},
+                      Socks5Auth auth = {});
 
     /// @brief Завершить глобальное обслуживание libcurl после окончания всех запросов.
     ~Telegram() override;

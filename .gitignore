@@ -15,3 +15,6 @@
 /deploy/be7000/.env
 /deploy/be7000/share.password
 /deploy/be7000/config.yml
+
+# Учётные данные прокси создаются только на целевом устройстве.
+socks5.auth

@@ -2,7 +2,7 @@
  * @file socks5_transport.cpp
  * @brief Автономная проверка маршрута libcurl через локальную имитацию SOCKS5.
  *
- * Проверяем передачу доменного имени прокси и отсутствие обхода через NO_PROXY.
+ * Проверяем доменное имя, RFC 1929, отказ при неверном пароле и отсутствие обхода NO_PROXY.
  * Имитация намеренно отклоняет CONNECT до TLS: настоящий токен не используется.
  *
  * @author Мизикин Владислав
@@ -33,7 +33,13 @@ class TestProxy
     asio::steady_timer timer_{io_};
     std::array<unsigned char, 512> buf_{};
     // Ответы без аутентификации и с отказом CONNECT, соответственно.
-    const std::array<unsigned char, 2> greeting_{5, 0};
+    std::array<unsigned char, 2> greeting_{5, 0};
+    std::array<unsigned char, 2> auth_reply_{1, 1};
+    bool auth_required_{};
+    bool auth_seen_{};
+    bool auth_ok_{};
+    static constexpr std::string_view user_ = "proxy-test";
+    static constexpr std::string_view password_ = "secret-test-123";
     const std::array<unsigned char, 10> refused_{5, 5, 0, 1, 0, 0, 0, 0, 0, 0};
     bool matched_{};
 
@@ -68,7 +74,39 @@ class TestProxy
         });
     }
 
-    /// @brief Принять приветствие SOCKS5 и согласовать отсутствие аутентификации.
+    /// @brief Принять запрос RFC 1929 и проверить оба поля до разрешения CONNECT.
+    void authenticate()
+    {
+        asio::async_read(socket_, asio::buffer(buf_.data(), 2), [this](Error ec, std::size_t)
+        {
+            if (ec || buf_[0] != 1 || !buf_[1])
+                return finish();
+            const std::size_t len = buf_[1];
+            asio::async_read(socket_, asio::buffer(buf_.data(), len + 1), [this, len](Error e, std::size_t)
+            {
+                if (e || !buf_[len])
+                    return finish();
+                const bool correct_user = std::string_view(reinterpret_cast<const char*>(buf_.data()), len) == user_;
+                const std::size_t plen = buf_[len];
+                asio::async_read(socket_, asio::buffer(buf_.data(), plen), [this, correct_user, plen](Error err, std::size_t)
+                {
+                    if (err)
+                        return finish();
+                    auth_seen_ = true;
+                    auth_ok_ = correct_user && std::string_view(reinterpret_cast<const char*>(buf_.data()), plen) == password_;
+                    auth_reply_[1] = auth_ok_ ? 0 : 1;
+                    asio::async_write(socket_, asio::buffer(auth_reply_), [this](Error er, std::size_t)
+                    {
+                        if (er || !auth_ok_)
+                            return finish();
+                        connect_request();
+                    });
+                });
+            });
+        });
+    }
+
+    /// @brief Принять приветствие SOCKS5 и выбрать требуемый метод аутентификации.
     void handshake()
     {
         asio::async_read(socket_, asio::buffer(buf_.data(), 2), [this](Error ec, std::size_t)
@@ -78,19 +116,25 @@ class TestProxy
             const std::size_t len = buf_[1];
             asio::async_read(socket_, asio::buffer(buf_.data(), len), [this, len](Error e, std::size_t)
             {
-                if (e || std::find(buf_.begin(), buf_.begin() + len, 0) == buf_.begin() + len)
+                if (e || std::find(buf_.begin(), buf_.begin() + len, greeting_[1]) == buf_.begin() + len)
                     return finish();
                 asio::async_write(socket_, asio::buffer(greeting_), [this](Error err, std::size_t)
                 {
                     if (err)
                         return finish();
-                    connect_request();
+                    if (auth_required_)
+                        authenticate();
+                    else
+                        connect_request();
                 });
             });
         });
     }
 
 public:
+    /// @brief Выбрать проверку без аутентификации либо обязательный RFC 1929.
+    explicit TestProxy(bool auth) : auth_required_(auth) { greeting_[1] = auth ? 2 : 0; }
+
     /// @brief Адрес локального имитатора с назначенным ОС свободным портом.
     std::string address() const
     {
@@ -117,32 +161,44 @@ public:
 
     /// @brief Результат читается только после завершения потока сервера.
     bool matched() const { return matched_; }
+    /// @brief Признаки обмена RFC 1929; доступны после завершения потока.
+    bool auth_seen() const { return auth_seen_; }
+    bool auth_ok() const { return auth_ok_; }
 };
 } // namespace
 
-/// @brief Проверить фактический запрос через SOCKS5 при NO_PROXY=* и отказе прокси.
+/// @brief Проверить фактический обмен через SOCKS5 при NO_PROXY=* и отказах прокси.
 int main()
 {
     try
     {
-        TestProxy proxy;
-        // Заведомо недействительный токен; даже при регрессии он не раскрывает секрет.
-        jk::Telegram api("0:invalid", false, proxy.address());
-        std::jthread server([&proxy] { proxy.serve(); });
-        bool rejected = false;
-        try
+        // Все случаи заканчиваются отказом до TLS. Секреты и токен условные.
+        for (int scenario = 0; scenario < 3; ++scenario)
         {
-            api.call("getMe");
+            TestProxy proxy(scenario != 0);
+            jk::Socks5Auth auth;
+            if (scenario != 0)
+                auth = {"proxy-test", scenario == 1 ? "secret-test-123" : "wrong-test-password"};
+            jk::Telegram api("0:invalid", false, proxy.address(), auth);
+            std::jthread server([&proxy] { proxy.serve(); });
+            bool rejected = false;
+            try
+            {
+                api.call("getMe");
+            }
+            catch (const jk::ApiError& e)
+            {
+                const std::string diagnostic(e.what());
+                rejected = e.transport != 0 && e.http == 0 && e.api == 0 &&
+                           diagnostic.find("0:invalid") == std::string::npos &&
+                           (auth.password.empty() || diagnostic.find(auth.password) == std::string::npos);
+            }
+            server.join();
+            if (!rejected || proxy.matched() != (scenario != 2) ||
+                proxy.auth_seen() != (scenario != 0) || proxy.auth_ok() != (scenario == 1))
+                throw std::runtime_error("Не подтверждены маршрут SOCKS5, аутентификация или отказ без обхода.");
         }
-        catch (const jk::ApiError& e)
-        {
-            rejected = e.transport != 0 && e.http == 0 && e.api == 0 &&
-                       std::string(e.what()).find("0:invalid") == std::string::npos;
-        }
-        server.join();
-        if (!proxy.matched() || !rejected)
-            throw std::runtime_error("Не подтверждён обязательный SOCKS5 с удалённым DNS и отказом транспорта.");
-        std::cout << "SOCKS5: DNS на прокси, NO_PROXY не обходит заданный маршрут, CONNECT отклонён.\n";
+        std::cout << "SOCKS5: DNS на прокси, NO_PROXY не обходит маршрут; RFC 1929 и отказ проверены.\n";
     }
     catch (const std::exception& e)
     {
