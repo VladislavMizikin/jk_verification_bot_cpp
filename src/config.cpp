@@ -7,7 +7,7 @@
  * текущего пользователя. Токен не включается в объект Config.
  *
  * @author Мизикин Владислав
- * @date 27.11.2026
+ * @date 28.11.2026
  */
 
 #include "config.hpp"
@@ -43,6 +43,18 @@ std::filesystem::path local_config_path()
     if (!root.is_absolute())
         throw RuleError("Не определён абсолютный локальный каталог настроек. Укажите --config PATH.");
     return root / "JK_Assorty_Bot" / "TestCpp" / "config.json";
+}
+
+void validate_socks5_proxy(const std::string& proxy)
+{
+    if (proxy.empty())
+        return;
+    // Только SOCKS5 с удалённым DNS. Не допускаем пароли, URL-пути и другие схемы.
+    static const std::regex format(R"(socks5h://([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([0-9]{1,5}))");
+    std::smatch match;
+    if (!std::regex_match(proxy, match, format) || std::stoi(match[2].str()) < 1 ||
+        std::stoi(match[2].str()) > 65535)
+        throw RuleError("socks5_proxy: требуется socks5h://HOST:PORT (порт 1–65535, без учётных данных).");
 }
 
 Config load_config(const std::filesystem::path& file)
@@ -88,6 +100,13 @@ Config load_config(const std::filesystem::path& file)
         if (!value->is_bool())
             throw RuleError("native_ca должен иметь логический тип true или false.");
         c.native_ca = value->as_bool();
+    }
+    if (const auto* value = j.as_object().if_contains("socks5_proxy"))
+    {
+        if (!value->is_string())
+            throw RuleError("socks5_proxy должен иметь строковый тип.");
+        c.socks5_proxy = str(*value);
+        validate_socks5_proxy(c.socks5_proxy);
     }
     return c;
 }

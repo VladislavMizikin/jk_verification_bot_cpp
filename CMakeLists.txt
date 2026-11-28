@@ -40,6 +40,15 @@ if(BUILD_TESTING)
     add_executable(jk_tests tests/tests.cpp)
     target_link_libraries(jk_tests PRIVATE jk_core)
     add_test(NAME jk_tests COMMAND jk_tests)
+    # Реальный обмен с локальной имитацией SOCKS5, без обращения к Telegram при штатном маршруте.
+    add_executable(jk_socks5_test tests/socks5_transport.cpp)
+    target_link_libraries(jk_socks5_test PRIVATE jk_core)
+    if(WIN32)
+        target_link_libraries(jk_socks5_test PRIVATE ws2_32 mswsock)
+    endif()
+    add_test(NAME jk_socks5_transport COMMAND jk_socks5_test)
+    set_tests_properties(jk_socks5_transport PROPERTIES TIMEOUT 30
+        ENVIRONMENT "NO_PROXY=*;no_proxy=*;HTTPS_PROXY=http://127.0.0.1:1;https_proxy=http://127.0.0.1:1;ALL_PROXY=http://127.0.0.1:1")
     # Отдельная проверка аргументов и локальных каталогов не обращается к Telegram.
     add_test(NAME jk_config_launch
              COMMAND ${CMAKE_COMMAND} "-DBOT=$<TARGET_FILE:jk_bot>"

@@ -8,3 +8,10 @@
 *.sqlite3*
 
 /CMakeUserPresets.json
+
+/dist/
+/participants*.txt
+/deploy/be7000/config.json
+/deploy/be7000/.env
+/deploy/be7000/share.password
+/deploy/be7000/config.yml

@@ -7,7 +7,7 @@
  * события Telegram и вызывает периодическое обслуживание Bot.
  *
  * @author Мизикин Владислав
- * @date 27.11.2026
+ * @date 28.11.2026
  */
 
 #include "bot.hpp"
@@ -57,6 +57,7 @@ int wmain(int argc, wchar_t** argv)
         std::filesystem::path config = "config.json", file;
         std::string mode = "run";
         bool native_ca = false;
+        bool require_socks5 = false;
         bool config_selected = false;
         bool local_config = false;
         for (int i = 1; i < argc; ++i)
@@ -65,10 +66,11 @@ int wmain(int argc, wchar_t** argv)
             if (a == "--help")
             {
                 std::cout
-                    << "jk_bot [--config PATH | --local-config] [--ca-native] "
+                    << "jk_bot [--config PATH | --local-config] [--ca-native] [--require-socks5] "
                     "[--check | --import FILE | --import-ids FILE | --backup FILE]\n"
                     << "--local-config: настройки текущего пользователя вне каталога проекта.\n"
-                    << "--ca-native: дополнительно использовать системное хранилище CA (Windows).\n";
+                    << "--ca-native: дополнительно использовать системное хранилище CA (Windows).\n"
+                    << "--require-socks5: запрет сетевого запуска без socks5_proxy в конфигурации.\n";
                 return 0;
             }
             if (a == "--config" && i + 1 < argc && !config_selected)
@@ -84,6 +86,8 @@ int wmain(int argc, wchar_t** argv)
             }
             else if (a == "--ca-native" && !native_ca)
                 native_ca = true;
+            else if (a == "--require-socks5" && !require_socks5)
+                require_socks5 = true;
             else if (a == "--check" && mode == "run")
                 mode = "check";
             else if ((a == "--import" || a == "--import-ids" || a == "--backup") && i + 1 < argc &&
@@ -116,11 +120,17 @@ int wmain(int argc, wchar_t** argv)
         }
         // Явный аргумент сохраняет прежний контракт; локальная настройка переносит выбор доверия из IDE.
         native_ca = native_ca || cfg.native_ca;
-        Telegram api(get_token(config), native_ca);
+        // Контейнерный запуск запрещён без явно заданного прокси; проверка до getMe и токена.
+        if (require_socks5 && cfg.socks5_proxy.empty())
+            throw RuleError("--require-socks5: задайте socks5_proxy в конфигурации.");
+        Telegram api(get_token(config), native_ca, cfg.socks5_proxy);
         std::cout << "libcurl " << Telegram::backend()
             << "\nCA: " << (native_ca
                                 ? "штатное хранилище libcurl + Windows ROOT/CA"
                                 : "штатные настройки libcurl")
+            << "\nТранспорт: " << (cfg.socks5_proxy.empty()
+                                      ? "штатные настройки libcurl"
+                                      : "обязательный SOCKS5, DNS на прокси")
             << "\nПроверка getMe...\n" << std::flush;
         auto me = api.call("getMe");
         if (!b(me, "is_bot") || n(me, "id") <= 0 || text(me, "username").empty())

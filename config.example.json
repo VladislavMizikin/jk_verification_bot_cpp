@@ -6,5 +6,6 @@
   "data_dir": "data_cpp",
   "policy_url": "",
   "tick_seconds": 30,
-  "native_ca": false
+  "native_ca": false,
+  "socks5_proxy": ""
 }

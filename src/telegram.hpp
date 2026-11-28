@@ -7,7 +7,7 @@
  * секретный URL в диагностических сообщениях не используется.
  *
  * @author Мизикин Владислав
- * @date 27.11.2026
+ * @date 28.11.2026
  */
 
 #pragma once
@@ -50,6 +50,8 @@ class Telegram final : public Api
     std::string base_;
     /// @brief Признак дополнительного доверия системным сертификатам Windows.
     bool native_ca_{};
+    /// @brief Явный адрес SOCKS5 с удалённым разрешением DNS; не допускает обхода прокси.
+    std::string socks5_proxy_;
 
 public:
     // Системное хранилище Windows подключается только по явному запросу.
@@ -57,8 +59,9 @@ public:
      * @brief Инициализировать libcurl и проверить формат токена.
      * @param token Секрет BotFather.
      * @param native_ca Разрешить системное хранилище CA Windows; на неподдерживаемой платформе — отказ.
+     * @param socks5_proxy Адрес socks5h://HOST:PORT без пароля; пустой сохраняет штатный выбор libcurl.
      */
-    explicit Telegram(std::string token, bool native_ca = false);
+    explicit Telegram(std::string token, bool native_ca = false, std::string socks5_proxy = {});
 
     /// @brief Завершить глобальное обслуживание libcurl после окончания всех запросов.
     ~Telegram() override;

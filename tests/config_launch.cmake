@@ -1,5 +1,5 @@
 # Проверка переносимого запуска без сети, токенов и реальных пользовательских данных.
-# Автор: Мизикин Владислав. Дата: 27.11.2026.
+# Автор: Мизикин Владислав. Дата: 28.11.2026.
 cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED BOT OR NOT EXISTS "${BOT}")
     message(FATAL_ERROR "Не найден исполняемый файл jk_bot.")
@@ -52,6 +52,30 @@ expect_error("База ещё не создана" "${root}/local" "${home}" "${
 file(WRITE "${local}/config.json" "${native_invalid}")
 expect_error("native_ca должен иметь логический тип" "${root}/local" "${home}" "${root}/local"
              --local-config --check)
+
+# Обязательный прокси проверяется до чтения токена, а резервная копия остаётся автономной.
+file(WRITE "${local}/config.json" "${valid}")
+expect_error("--require-socks5: задайте socks5_proxy" "${root}/local" "${home}" "${root}/local"
+             --local-config --require-socks5 --check)
+expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"
+             --local-config --require-socks5 --backup "${backup}")
+foreach(proxy IN ITEMS [=[null]=] [=[true]=] [=[123]=] [=["http://127.0.0.1:1080"]=]
+        [=["socks5://127.0.0.1:1080"]=] [=["socks5h://127.0.0.1:0"]=]
+        [=["socks5h://127.0.0.1:65536"]=] [=["socks5h://user:secret@localhost:1080"]=]
+        [=["socks5h://localhost:1080/path"]=])
+    string(JSON cfg SET "${valid}" socks5_proxy "${proxy}")
+    file(WRITE "${local}/config.json" "${cfg}")
+    expect_error("socks5_proxy" "${root}/local" "${home}" "${root}/local"
+                 --local-config --require-socks5 --check)
+endforeach()
+string(JSON cfg SET "${valid}" socks5_proxy [=["socks5h://127.0.0.1:1080"]=])
+file(WRITE "${local}/config.json" "${cfg}")
+expect_error("TELEGRAM_BOT_TOKEN" "${root}/local" "${home}" "${root}/local"
+             --local-config --require-socks5 --check)
+string(JSON cfg SET "${valid}" socks5_proxy [=[""]=])
+file(WRITE "${local}/config.json" "${cfg}")
+expect_error("--require-socks5: задайте socks5_proxy" "${root}/local" "${home}" "${root}/local"
+             --local-config --require-socks5 --check)
 
 # Прежний способ запуска и относительный config.json остаются доступными.
 expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"

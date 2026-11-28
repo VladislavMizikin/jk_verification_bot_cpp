@@ -7,10 +7,11 @@
  * и содержимого ответов. Не принимает решений о допуске пользователей.
  *
  * @author Мизикин Владислав
- * @date 27.11.2026
+ * @date 28.11.2026
  */
 
 #include "telegram.hpp"
+#include "config.hpp"
 #include <boost/system/error_code.hpp>
 #include <curl/curl.h>
 #include <algorithm>
@@ -70,8 +71,10 @@ static size_t receive(char* p, size_t s, size_t n, void* dst)
     }
 }
 
-Telegram::Telegram(std::string token, bool native_ca) : native_ca_(native_ca)
+Telegram::Telegram(std::string token, bool native_ca, std::string socks5_proxy)
+    : native_ca_(native_ca), socks5_proxy_(std::move(socks5_proxy))
 {
+    validate_socks5_proxy(socks5_proxy_);
 #if !defined(_WIN32) || !defined(CURLSSLOPT_NATIVE_CA)
     if (native_ca_)
         throw RuleError("--ca-native доступен только в Windows с поддержкой CURLSSLOPT_NATIVE_CA.");
@@ -127,6 +130,14 @@ J Telegram::call(std::string_view method, O args)
         }
     };
     option(CURLOPT_URL, url.c_str());
+    if (!socks5_proxy_.empty())
+    {
+        // Явный прокси имеет приоритет над окружением; NO_PROXY не может обойти его.
+        // При отказе SOCKS5 нет повторного запроса без прокси. TLS по-прежнему сквозной.
+        option(CURLOPT_PROXY, socks5_proxy_.c_str());
+        option(CURLOPT_PROXYTYPE, static_cast<long>(CURLPROXY_SOCKS5_HOSTNAME));
+        option(CURLOPT_NOPROXY, "");
+    }
     option(CURLOPT_HTTPHEADER, headers.get());
     option(CURLOPT_POST, 1L);
     option(CURLOPT_POSTFIELDS, request.c_str());
@@ -165,8 +176,13 @@ J Telegram::call(std::string_view method, O args)
             stage = "DNS прокси";
             break;
         case CURLE_COULDNT_CONNECT:
-            stage = "TCP-соединение";
+            stage = socks5_proxy_.empty() ? "TCP-соединение" : "TCP-соединение с прокси";
             break;
+#if LIBCURL_VERSION_NUM >= 0x074900
+        case CURLE_PROXY:
+            stage = "обмен с прокси";
+            break;
+#endif
         case CURLE_OPERATION_TIMEDOUT:
             stage = "тайм-аут соединения или ответа";
             break;

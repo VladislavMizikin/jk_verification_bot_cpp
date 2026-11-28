@@ -1,0 +1,14 @@
+# В контекст сборки входят только необходимые исходники и тесты.
+**
+!Dockerfile
+!CMakeLists.txt
+!src/
+!src/**
+!tests/
+!tests/**
+# Даже случайные секреты внутри этих каталогов не передаются.
+**/.env
+**/config.json
+**/*.sqlite3*
+**/participants*.json
+**/participants*.txt
