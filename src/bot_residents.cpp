@@ -30,14 +30,88 @@ Id numeric_prefix(std::string_view value)
     return result;
 }
 
-/// @brief Текстовая шкала для интерфейса Telegram; не используется при неизвестном или противоречивом количестве.
-std::string coverage_bar(Id count, Id total)
+/// @brief Экранировать названия корпусов из конфигурации перед включением в HTML.
+std::string html_text(std::string_view value)
 {
-    if (total <= 0 || count < 0 || count > total) return {};
-    const auto filled = count * 10 / total;
     std::string out;
-    for (Id i = 0; i < 10; ++i) out += i < filled ? "■" : "□";
+    for (const char c : value)
+    {
+        switch (c)
+        {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+        default: out += c; break;
+        }
+    }
     return out;
+}
+
+/// @brief Представить отношение с точностью до 0,001 процентного пункта для CSS, без зависимости от локали.
+std::string coverage_width(Id count, Id total)
+{
+    const auto thousandths = count * 100000 / total;
+    const auto fraction = std::to_string(1000 + thousandths % 1000).substr(1);
+    return std::to_string(thousandths / 1000) + "." + fraction + "%";
+}
+
+/// @brief Шкала охвата без округления до целых сегментов; неизвестное или противоречивое значение не рисуем.
+std::string coverage_row(std::string_view title, Id count, Id total)
+{
+    const auto s = [](Id value) { return std::to_string(value); };
+    const bool valid = total > 0 && count >= 0 && count <= total;
+    std::string label = s(count) + " / " + (total > 0 ? s(total) : "?");
+    if (valid)
+    {
+        const auto tenths = (count * 1000 + total / 2) / total;
+        label += " · " + s(tenths / 10) + "," + s(tenths % 10) + "%";
+    }
+    std::string out = "<div class=\"coverage\"><div class=\"line\"><span class=\"name\">" + html_text(title) +
+        "</span><span class=\"value\">" + label + "</span></div>";
+    if (valid)
+    {
+        out += "<div class=\"track\"><div class=\"fill\" style=\"width:" + coverage_width(count, total) + "\"></div></div>";
+    }
+    else
+    {
+        out += "<div class=\"hint\">Требуется сверка</div>";
+    }
+    return out + "</div>";
+}
+
+/// @brief Статическое представление без JavaScript, внешних ресурсов, запросов и отдельных полномочий.
+std::string status_widget(Id actual, Id local, Id confirmed, Id bots, Id covered, Id total,
+                          bool complete, const std::string& detail, bool enforce, bool imported)
+{
+    std::string html = R"HTML(<style>
+h3{margin:0 0 9px;font-size:17px}
+.control{margin-top:12px;padding-top:8px;border-top:1px solid var(--tg-theme-section-separator-color)}
+.metrics{display:flex;gap:6px;margin-bottom:12px}
+.metric{flex:1;min-width:0;background:var(--tg-theme-secondary-bg-color);border-radius:7px;padding:7px 4px;text-align:center}
+.number{font-size:22px;font-weight:bold;line-height:1.2}
+.hint{font-size:12px;color:var(--tg-theme-hint-color)}
+.coverage{margin:7px 0}
+.line{display:flex;align-items:center;justify-content:space-between;gap:5px;font-size:13px;margin-bottom:3px}
+.name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.value{flex-shrink:0;font-weight:bold}
+.track{height:7px;background:var(--tg-theme-section-separator-color);border-radius:4px;overflow:hidden}
+.fill{height:7px;background:#2e9867;border-radius:4px}
+</style><h3>Состояние группы</h3><div class="metrics">)HTML";
+    const auto metric = [](Id value, std::string_view name)
+    {
+        return "<div class=\"metric\"><div class=\"number\">" + std::to_string(value) +
+            "</div><div class=\"hint\">" + std::string(name) + "</div></div>";
+    };
+    html += metric(actual, "Участников") + metric(confirmed, "Допущены") + metric(bots, "Боты") + "</div>";
+    html += "<h3>Охват квартир</h3>" + coverage_row("Всего", covered, total) + detail;
+    if (!complete) html += "<div class=\"hint\">Предварительно: перечень квартир не заполнен.</div>";
+    html += "<div class=\"control\"><h3>Контроль доступа</h3><div class=\"line\"><span>Автоисключение</span><b>" +
+        std::string(enforce ? "Включено" : "Выключено") + "</b></div><div class=\"line\"><span>Учтено в реестре</span><b>" +
+        std::to_string(local) + " / " + std::to_string(actual) + "</b></div><div class=\"line\"><span>Импорт состава</span><b>" +
+        (imported ? "Выполнен" : "Не выполнен") + "</b></div></div>";
+    return html;
 }
 }
 
@@ -150,7 +224,7 @@ void Bot::admin_status(Id uid)
         "\nСрок собственников истекает в ближайшие 30 суток: " + s(expiring) +
         "\nЗаблокированы (весь реестр): " + s(blocked);
     msg += "\n\nОхват квартир (действующие собственники, включая вне группы)";
-    std::string detail;
+    std::string detail, graph;
     Id covered_total = 0, apartment_total = 0;
     bool known_total = true, complete = true, inconsistent = false;
     for (const auto& h : cfg_.houses)
@@ -168,8 +242,7 @@ void Bot::admin_status(Id uid)
         apartment_total += total;
         detail += "\n" + str(h.value()) + ": " + s(count) + " из " + (total ? s(total) : "неизвестно");
         if (!catalog) detail += " (перечень не заполнен)";
-        const auto bar = coverage_bar(count, total);
-        if (!bar.empty()) detail += "\n" + bar;
+        graph += coverage_row(str(h.value()), count, total);
     }
     msg += "\n" + s(covered_total) + " из " + (known_total ? s(apartment_total) : "неизвестно");
     if (known_total && !inconsistent)
@@ -178,7 +251,6 @@ void Bot::admin_status(Id uid)
         msg += " (" + s(tenths / 10) + "," + s(tenths % 10) + "%)";
     }
     if (!complete) msg += " — предварительно";
-    if (known_total && !inconsistent) msg += "\n" + coverage_bar(covered_total, apartment_total);
     if (known_total && !inconsistent) msg += "\nКвартир без подтверждённых собственников: " + s(apartment_total - covered_total);
     msg += detail;
     if (invalid) msg += "\nЗаписей с некорректным адресом: " + s(invalid) + ". Требуется сверка.";
@@ -189,7 +261,14 @@ void Bot::admin_status(Id uid)
         "\nУчтено участников: " + s(local) + " из " + s(actual) +
         "\nИмпорт проверенного состава: " + date_text(s_.number("snapshot_at"));
     if (local != actual) msg += "\nКоличество не совпадает. Требуется сверка состава.";
-    send(uid, msg, {row(button("Все жители", "residents:0")), row(button("Управление верификацией", "admin")),
-                    row(button("Главное меню", "menu"))});
+    ScreenText display(std::move(msg));
+    // Высота виджета Telegram ограничена 600 px, прокрутки внутри нет. Для большого ЖК
+    // остаётся полный текстовый экран. В текущей конфигурации пять корпусов.
+    if (cfg_.houses.size() <= 6)
+        display.widget_html = status_widget(actual, local, owners + recommended, bots, covered_total,
+                                            known_total && !inconsistent ? apartment_total : 0, complete, graph,
+                                            s_.number("enforce") != 0, s_.number("snapshot_at") > 0);
+    send(uid, std::move(display), {row(button("Все жители", "residents:0")), row(button("Управление верификацией", "admin")),
+                                  row(button("Главное меню", "menu"))});
 }
 } // namespace jk

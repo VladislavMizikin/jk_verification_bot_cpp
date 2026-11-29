@@ -120,6 +120,7 @@ struct FakeApi : Api
     std::map<Id, std::map<Id, J>> messages;
     std::map<Id, Id> latest;
     bool edit_denied = false;
+    int widget_error = 0; // Окончательный отказ или ограничение частоты вызова sendWidget.
     bool allow_invites = false;
     bool bot_rights = true;
 
@@ -232,11 +233,14 @@ struct FakeApi : Api
             messages[chat][mid].as_object()["reply_markup"] = args.at("reply_markup");
             return messages[chat][mid];
         }
-        if (m == "sendMessage" || m == "editMessageText")
+        if (m == "sendMessage" || m == "editMessageText" || m == "sendWidget")
         {
             auto chat = n(args, "chat_id");
-            auto mid = m == "sendMessage" ? next_message++ : n(args, "message_id");
-            if (m == "editMessageText" && (edit_denied || !messages[chat].contains(mid)))
+            if (m == "sendWidget" && widget_error)
+                throw ApiError(std::string(m), widget_error, widget_error, 0);
+            auto mid = m == "editMessageText" ? n(args, "message_id") : next_message++;
+            if (m == "editMessageText" && (edit_denied || !messages[chat].contains(mid) ||
+                                           exists(get(messages[chat][mid], "widget"))))
             {
                 throw ApiError(std::string(m), 400, 400, 0);
             }
@@ -245,8 +249,17 @@ struct FakeApi : Api
                   {"chat", O{{"id", chat},
                              {"type", chat > 0 ? "private" : "supergroup"}}},
                   {"from", O{{"id", 30},
-                             {"is_bot", true}}},
-                  {"text", text(args, "text")}};
+                             {"is_bot", true}}}};
+            // В ответе Telegram виджет — медиа с подписью, а не текстовое сообщение.
+            if (m == "sendWidget")
+            {
+                CHECK(chat > 0 && !text(args, "html").empty());
+                CHECK(!args.contains("text") && !args.contains("link_preview_options"));
+                CHECK(!b(args, "allow_queries") && b(args, "protect_content"));
+                msg["caption"] = args.at("caption");
+                msg["widget"] = O{};
+            }
+            else msg["text"] = text(args, "text");
             if (args.contains("reply_markup"))
             {
                 msg["reply_markup"] = args.at("reply_markup");
@@ -2730,7 +2743,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
         x.s.accept(20, rid);
         x.s.confirm(40, rid);
         x.msg(10, "/status");
-        const auto status = text(x.api.last_message(10), "text");
+        const auto status = text(x.api.last_message(10), "caption");
         CHECK(status.find("Собственники: 2") != status.npos);
         CHECK(status.find("Допущены по рекомендации: 1") != status.npos);
         CHECK(status.find("Не верифицированы: 1") != status.npos);
@@ -2764,7 +2777,142 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
         x.press(10, "Назад");
         CHECK(text(x.api.last_message(10), "text").find("Страница 2 из 2") != std::string::npos);
         x.press(10, "Назад");
-        CHECK(text(x.api.last_message(10), "text").starts_with("Состояние группы"));
+        CHECK(text(x.api.last_message(10), "caption").starts_with("Состояние группы"));
+    });
+    // График и резервная подпись вычисляются из одного снимка. Переходы из медиа
+    // используют обычные кнопки и не пытаются редактировать виджет как текст.
+    test("status_widget_navigation_and_caption", []
+    {
+        Scenario x(false, true);
+        x.s.verify(10, 40, "1", "2", "personal");
+        x.msg(10, "/start");
+        x.press(10, "Администрирование");
+        x.press(10, "Состояние");
+        auto message = x.api.last_message(10);
+        CHECK(exists(get(message, "widget")));
+        CHECK(text(message, "text").empty());
+        CHECK(text(message, "caption").find("1 из 3 (33,3%)") != std::string::npos);
+        CHECK(text(message, "caption").find("□") == std::string::npos);
+        auto call = std::find_if(x.api.calls.rbegin(), x.api.calls.rend(), [](const auto& c) { return c.first == "sendWidget"; });
+        CHECK(call != x.api.calls.rend());
+        const auto html = text(call->second, "html");
+        CHECK(html.find("width:33.333%") != std::string::npos);
+        CHECK(html.find("<script") == std::string::npos);
+        CHECK(x.api.messages[10].size() == 1);
+        auto old = n(message, "message_id");
+        auto edited = x.api.count("editMessageText", 10);
+        x.press(10, "Назад");
+        CHECK(text(x.api.last_message(10), "text").starts_with("Администрирование"));
+        CHECK(x.api.count("editMessageText", 10) == edited);
+        CHECK(!x.api.messages[10].contains(old));
+        x.press(10, "Состояние");
+        x.press(10, "Все жители");
+        CHECK(text(x.api.last_message(10), "text").starts_with("Все жители"));
+        x.press(10, "Назад");
+        CHECK(exists(get(x.api.last_message(10), "widget")));
+        x.press(10, "Главное меню");
+        CHECK(x.api.messages[10].size() == 1);
+        CHECK(!exists(get(x.api.last_message(10), "widget")));
+    });
+    // Пять корпусов текущего ЖК: неполный адресный перечень не мешает графику.
+    // В имени корпуса проверяем экранирование HTML; при слишком длинной подписи — полный текст.
+    test("status_widget_five_houses_and_caption_limit", []
+    {
+        Config cfg = test_config();
+        cfg.houses = {{"1", "Корпус 1"}, {"2", "Корпус 2"}, {"3", "Корпус 3"},
+                      {"4", "Корпус 4"}, {"5", "Корпус 5"}};
+        cfg.apartment_counts = {{"1", 55}, {"2", 50}, {"3", 55}, {"4", 51}, {"5", 51}};
+        Scenario x;
+        x.s.verify(10, 10, "5", "1", "personal");
+        x.s.verify(10, 60, "3", "123", "personal");
+        const auto status = [&](const Config& config)
+        {
+            Bot bot(config, x.api, x.s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}});
+            bot.dispatch(O{{"message", O{{"message_id", x.api.next_message++},
+                {"chat", O{{"id", 10}, {"type", "private"}}}, {"from", x.api.account(10)}, {"text", "/status"}}}});
+        };
+        status(cfg);
+        auto message = x.api.last_message(10);
+        CHECK(exists(get(message, "widget")));
+        const auto caption = text(message, "caption");
+        CHECK(caption.find("2 из 262 (0,8%) — предварительно") != std::string::npos);
+        CHECK(caption.find("Корпус 5: 1 из 51") != std::string::npos);
+        auto last_html = [&]
+        {
+            auto it = std::find_if(x.api.calls.rbegin(), x.api.calls.rend(), [](const auto& c) { return c.first == "sendWidget"; });
+            CHECK(it != x.api.calls.rend());
+            return text(it->second, "html");
+        };
+        auto html = last_html();
+        CHECK(html.size() <= 32768);
+        CHECK(html.find("width:0.763%") != std::string::npos);
+        CHECK(html.find("width:1.818%") != std::string::npos);
+        CHECK(html.find("width:1.960%") != std::string::npos);
+        cfg.houses["1"] = "Корпус <1> & другие";
+        status(cfg);
+        CHECK(last_html().find("Корпус &lt;1&gt; &amp; другие") != std::string::npos);
+        const auto sent = x.api.count("sendWidget", 10);
+        for (auto& h : cfg.houses) h.value() = std::string(50, 'X');
+        cfg.houses["6"] = std::string(50, 'X');
+        cfg.apartment_counts["6"] = 50;
+        status(cfg);
+        message = x.api.last_message(10);
+        CHECK(!exists(get(message, "widget")));
+        CHECK(text(message, "text").find("Состояние контроля доступа") != std::string::npos);
+        CHECK(x.api.count("sendWidget", 10) == sent);
+    });
+    // При окончательном отказе метода остаётся полный текст и рабочая навигация.
+    test("status_widget_definitive_fallback", []
+    {
+        Scenario x(false, true);
+        for (int code : {400, 404})
+        {
+            x.api.widget_error = code;
+            x.msg(10, "/status");
+            const auto message = x.api.last_message(10);
+            CHECK(!exists(get(message, "widget")));
+            CHECK(text(message, "text").find("0 из 3 (0,0%)") != std::string::npos);
+            CHECK(text(message, "text").find("□") == std::string::npos);
+            CHECK(x.api.messages[10].size() == 1);
+            x.press(10, "Главное меню");
+        }
+        CHECK(x.api.count("sendWidget", 10) == 2);
+    });
+    // Ограничение частоты и неопределённый сетевой отказ не приводят к повторной доставке статистики.
+    test("status_widget_no_fallback_after_uncertain_error", []
+    {
+        Scenario x(false, true);
+        x.msg(10, "/start");
+        const auto previous = n(x.s.user(10), "screen_message");
+        const auto sent = x.api.count("sendMessage", 10);
+        x.api.widget_error = 429;
+        x.msg(10, "/status");
+        CHECK(x.api.count("sendMessage", 10) == sent);
+        CHECK(n(x.s.user(10), "screen_message") == previous);
+        x.api.widget_error = 500;
+        x.msg(10, "/status");
+        CHECK(!exists(get(x.api.last_message(10), "widget")));
+        CHECK(text(x.api.last_message(10), "text").find("Ошибка связи") != std::string::npos);
+        CHECK(std::none_of(x.api.calls.begin(), x.api.calls.end(), [](const auto& c)
+        {
+            return c.first == "sendMessage" && text(c.second, "text").starts_with("Состояние группы");
+        }));
+    });
+    // После перезапуска виджет по-прежнему принадлежит существующей очереди очистки.
+    test("status_widget_restart_cleanup", []
+    {
+        Scenario x(false, true);
+        x.msg(10, "/status");
+        const auto message = x.api.last_message(10);
+        const auto previous = n(message, "message_id");
+        const auto edited = x.api.count("editMessageText", 10);
+        Bot restarted(test_config(false, true), x.api, x.s,
+                      O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}});
+        restarted.dispatch(O{{"callback_query", O{{"id", "q"}, {"from", x.api.account(10)},
+                            {"message", message}, {"data", "menu"}}}});
+        CHECK(!x.api.messages[10].contains(previous));
+        CHECK(x.api.messages[10].size() == 1);
+        CHECK(x.api.count("editMessageText", 10) == edited);
     });
     test("migration_v3_preserves_profile_and_owner", []
     {

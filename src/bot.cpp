@@ -452,6 +452,7 @@ void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
             }
         }
     }
+    auto widget_html = std::move(msg.widget_html);
     auto args = message_args(uid, std::move(msg), std::move(rows));
     if (personal && !args.contains("reply_markup") && reply.empty())
     {
@@ -464,7 +465,18 @@ void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
     auto user = personal ? s_.user(uid) : J{};
     const Id old = n(user, "screen_message"), kind = n(user, "screen_kind");
     const bool reply_keyboard = exists(get(get(args, "reply_markup"), "keyboard"));
-    const auto fingerprint = digest(json::serialize(args));
+    // Виджет имеет отдельный контракт Bot API. Полная текстовая подпись обязательна:
+    // старый клиент Telegram может показать только её. Не обрезаем статистику ради виджета.
+    const bool widget = personal && !reply_keyboard && !invite && !widget_html.empty() &&
+        widget_html.size() <= 32768 && utf16_size(text(args, "text")) <= 1024 && !args.contains("entities");
+    O widget_args;
+    if (widget)
+    {
+        widget_args = {{"chat_id", uid}, {"html", std::move(widget_html)}, {"caption", args.at("text")},
+                       {"allow_queries", false}, {"protect_content", true}};
+        if (args.contains("reply_markup")) widget_args["reply_markup"] = args.at("reply_markup");
+    }
+    auto fingerprint = digest(json::serialize(widget ? widget_args : args));
     Id delivered = 0, removal = 0;
     if (personal && kind == 2 && !reply_keyboard)
     {
@@ -480,8 +492,9 @@ void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
         {
             delivered = message_id;
         }
-        else
+        else if (!widget && !exists(get(screen_.active_message, "widget")))
         {
+            // Telegram не превращает виджет в текст и не заменяет HTML через editMessageText.
             auto edit = args;
             edit["message_id"] = message_id;
             if (!edit.contains("reply_markup"))
@@ -500,6 +513,23 @@ void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
                     throw;
                 }
             }
+        }
+    }
+    if (!delivered && widget)
+    {
+        try
+        {
+            delivered = n(api_.call("sendWidget", widget_args), "message_id");
+            if (delivered <= 0) throw std::runtime_error("Некорректный результат sendWidget.");
+        }
+        catch (const ApiError& e)
+        {
+            // Только однозначный отказ метода: при тайм-ауте/429/5xx доставка неизвестна
+            // или ограничена сервером, поэтому не отправляем второй вариант статистики.
+            if (e.transport || !((e.http == 400 && e.api == 400) ||
+                                  (e.http == 404 && (e.api == 404 || e.api == 0)))) throw;
+            std::cerr << "Виджет недоступен, используется текст: " << e.what() << '\n';
+            fingerprint = digest(json::serialize(args));
         }
     }
     if (!delivered)
@@ -3023,10 +3053,13 @@ void Bot::dispatch(const J& up)
             if (own_message && mid > 0 && !protected_invite)
             {
                 screen_.callback_message = mid;
-                if (n(state, "screen_message") == mid && n(state, "screen_kind") == 1 && !body.empty())
+                const bool widget = exists(get(m, "widget"));
+                if (n(state, "screen_message") == mid && n(state, "screen_kind") == 1 && (!body.empty() || widget))
                 {
                     screen_.message = mid;
                     screen_.active_message = m;
+                    // Виджеты содержат административную статистику; не воспроизводим её в диагностике.
+                    screen_.private_data |= widget;
                 }
             }
             // Старое сообщение может открыть актуальный раздел, но не подтверждать действие.
