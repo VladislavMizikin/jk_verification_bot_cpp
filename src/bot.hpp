@@ -7,7 +7,7 @@
  * уточняются через Api. Все обработчики вызываются последовательно.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #pragma once
@@ -37,17 +37,23 @@ class Bot
     J me_;
     /// @brief Ссылки на бота и владельца; контакт уточняется при проверке группы.
     std::string start_url_, contact_url_;
-    // Контекст текущего события и последние экраны незавершённых диалогов.
-    // Не храним идентификаторы экранов в реестре допуска; после перезапуска отправляем новый экран.
+    // Контекст одного события. Идентификаторы экрана хранятся отдельно от черновика допуска.
     struct ScreenContext
     {
-        Id user{}, message{}, previous_prompt{};
+        Id user{}, message{}, callback_message{};
         std::string first_name;
+        J account;
         bool navigation_view{};
     } screen_;
 
-    /// @brief Последний экран текстового шага по ID пользователя, только в оперативной памяти.
-    std::map<Id, Id> prompts_;
+    /// @brief Текст сообщения и явно сформированные сущности (без интерпретации пользовательского ввода как HTML).
+    struct ScreenText
+    {
+        std::string body;
+        A entities;
+        ScreenText(std::string value) : body(std::move(value)) {}
+        ScreenText(const char* value) : body(value) {}
+    };
 
     /// @brief Маршрут возврата и идентификатор только активного навигационного экрана.
     struct Navigation
@@ -61,20 +67,32 @@ class Bot
     std::map<Id, Navigation> navigation_;
 
     /// @brief Сформировать параметры сообщения и отфильтровать неуместные кнопки для получателя.
-    O message_args(Id uid, std::string text, A rows);
+    O message_args(Id uid, ScreenText text, A rows);
 
     /**
-     * @brief Показать экран диалога, сохраняя порядок сообщений пользователя.
-     * После текстового ввода создаёт новое сообщение и снимает кнопки предыдущего экрана.
-     * При нажатии кнопки обновляет текущий экран; при допустимом отказе редактирования создаёт новый.
+     * @brief Доставить новый экран и удалить заменённый; редактирование кнопочного экрана сохраняет ID.
+     * @param invite ID рекомендации, если сообщение содержит невосстановимую ссылку.
+     * @param reply Необязательная временная клавиатура штатного выбора пользователя.
      */
-    void send(Id uid, std::string text, A rows = {});
+    void send(Id uid, ScreenText text, A rows = {}, Id invite = 0, O reply = {});
+
+    /// @brief Удалить сообщение в личном чате; при отказе снять известные кнопки устаревшего экрана.
+    bool erase_message(Id uid, Id message, bool inline_keyboard = false);
+
+    /// @brief Повторить ограниченное число ранее неудачных удалений без хранения текста сообщений.
+    void cleanup_messages();
+
+    /// @brief Заменить временную диагностику без уничтожения действующего шага диалога.
+    void feedback(Id uid, std::string text);
+
+    /// @brief Удалить утратившие назначение сообщения с индивидуальными ссылками (ограниченная пачка).
+    void cleanup_invites();
 
     /**
      * @brief Отправить отдельное уведомление, не меняя экран диалога.
      * @return Признак успешного вызова API; для не запустивших бота пользователей — false.
      */
-    bool notify(Id uid, std::string text, A rows = {});
+    bool notify(Id uid, ScreenText text, A rows = {});
 
     /// @brief Показать раздел по текущим данным Store, не из кеша сообщений.
     void render_view(Id uid, const std::string& route);
@@ -88,6 +106,15 @@ class Bot
     /// @brief Запросить актуальное членство пользователя и обновить реестр.
     J live(Id uid);
 
+    /// @brief Проверить действующее основание и актуальное членство собственника перед изменением рекомендаций.
+    void require_sponsor(Id uid);
+
+    /// @brief Разрешить числовой ID или известный username; имя подтверждается актуальным ответом Telegram.
+    Id manual_target(std::string_view value);
+
+    /// @brief Проверить доступность выбранного аккаунта для ручной верификации.
+    J manual_user(Id uid);
+
     /// @brief Определить административную роль по конфигурации, делегированию и текущим правам Telegram.
     std::string role(Id uid);
 
@@ -100,8 +127,11 @@ class Bot
     /// @brief Сформировать отображаемый адрес из записи с ключом дома и квартирой.
     std::string place(const J& record);
 
-    /// @brief Сформировать подпись пользователя с устойчивым ID и известным именем.
+    /// @brief Сформировать подпись по известному имени и username; ID служит запасным обозначением.
     std::string label(Id uid);
+
+    /// @brief Добавить кликабельное имя профиля и, при подробном просмотре, числовой ID.
+    void append_user(ScreenText& msg, Id uid, bool detail = false);
 
     /// @brief Показать приветствие и условия обработки данных, учитывая контекст приглашения.
     void policy(Id uid);
@@ -199,7 +229,7 @@ class Bot
     std::string preview_hash();
 
     /// @brief Показать владельцу страницу предварительного списка (25 записей, отсчёт с нуля).
-    void list_candidates(Id uid, Id page);
+    void list_candidates(Id uid, Id page, std::string prefix = {});
 
     /// @brief Выключить автоматическое исключение и аннулировать текущий код разрешения.
     void pause();

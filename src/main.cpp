@@ -7,7 +7,7 @@
  * события Telegram и вызывает периодическое обслуживание Bot.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #include "bot.hpp"
@@ -60,7 +60,7 @@ bool startup_network(Action action, bool wait, bool& degraded, jk::Store* store 
             // 401/403 и другие окончательные ответы не маскируем ожиданием готовности VPN.
             if (!e.transport && e.http != 429 && e.api != 429 && !(e.http >= 500 && e.http < 600))
                 throw;
-            const auto delay = std::clamp(e.retry_after, 5, 60);
+            const auto delay = jk::api_retry_delay(e, 5);
             std::cerr << e.what() << "; ожидание готовности сети, повтор через " << delay << " с.\n";
             for (int i = 0; running && i < delay; ++i)
                 std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -250,13 +250,13 @@ int wmain(int argc, wchar_t** argv)
                     bot.tick();
                 }
             }
-            // При сетевом отказе выключаем исключение; задержка ограничена даже при retry_after.
+            // При сетевом отказе выключаем исключение; для 429 соблюдаем указанный Telegram срок ожидания.
             catch (const ApiError& e)
             {
                 std::cerr << e.what() << '\n';
                 s.set("enforce", 0);
                 s.set("arm_until", 0);
-                for (int i = 0; running && i < std::clamp(e.retry_after, 3, 60); ++i)
+                for (int i = 0; running && i < api_retry_delay(e, 3); ++i)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
             }
             catch (...)

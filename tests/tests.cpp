@@ -7,7 +7,7 @@
  * Проверки транспорта ограничены имитацией ошибок и формированием диагностики.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #include "bot.hpp"
@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -78,6 +79,7 @@ struct Registry
         s.observe(O{{"id", id},
                     {"first_name", "Тест"}}, true);
         s.consent(id);
+        s.membership(id, true, "member");
     }
 
     Id recommend(Id uid = 2, Id sponsor = 1, std::string category = "tenant")
@@ -105,7 +107,12 @@ struct FakeApi : Api
         {50, "member"}};
     std::vector<std::pair<std::string, J>> calls;
     std::set<Id> pending;
-    std::string fail;
+    std::string fail, fail_once;
+    std::map<Id, std::string> usernames{{10, "owner_test"}};
+    std::map<Id, std::string> names;
+    std::set<Id> restricted_members;
+    bool delete_denied = false;
+    Id markup_rejections = 0;
     // Храним реальные для имитации идентификаторы и содержимое сообщений по чатам.
     Id next_message = 1;
     std::map<Id, std::map<Id, J>> messages;
@@ -114,16 +121,29 @@ struct FakeApi : Api
     bool allow_invites = false;
     bool bot_rights = true;
 
+    O account(Id id)
+    {
+        return O{{"id", id}, {"first_name", names.contains(id) ? names.at(id) : "Тест"},
+                 {"username", usernames.contains(id) ? usernames.at(id) : ""}, {"is_bot", id == 30}};
+    }
+
     J call(std::string_view m, O args = {}) override
     {
         calls.emplace_back(std::string(m), args);
         auto id = n(J(args), "user_id");
-        if (m == fail)
+        if (m == fail || m == fail_once)
         {
+            fail_once.clear();
             throw ApiError(std::string(m), 500, 500, 0);
         }
         if (m == "getChat")
         {
+            if (n(args, "chat_id") > 0)
+            {
+                auto u = account(n(args, "chat_id"));
+                u["type"] = "private";
+                return u;
+            }
             return O{{"id", -100123},
                      {"type", "supergroup"},
                      {"permissions", O{{"can_invite_users", allow_invites}}}};
@@ -132,10 +152,8 @@ struct FakeApi : Api
         {
             auto it = members.find(id);
             return O{{"status", it == members.end() ? "left" : it->second},
-                     {"user", O{{"id", id},
-                                {"first_name", "Тест"},
-                                {"username", id == 10 ? "owner_test" : ""},
-                                {"is_bot", id == 30}}},
+                     {"user", account(id)},
+                     {"is_member", restricted_members.contains(id)},
                      {"can_restrict_members", bot_rights},
                      {"can_invite_users", bot_rights}};
         }
@@ -176,11 +194,36 @@ struct FakeApi : Api
         {
             return O{{"invite_link", "https://t.me/+test"}};
         }
+        if (m == "deleteMessage")
+        {
+            auto chat = n(args, "chat_id"), mid = n(args, "message_id");
+            if (delete_denied)
+            {
+                throw ApiError(std::string(m), 400, 400, 0);
+            }
+            // Транспорт нормализует точный ответ "message to delete not found".
+            messages[chat].erase(mid);
+            if (latest[chat] == mid)
+            {
+                latest.erase(chat);
+                for (auto it = messages[chat].rbegin(); it != messages[chat].rend(); ++it)
+                {
+                    if (n(get(it->second, "from"), "id") == 30)
+                    {
+                        latest[chat] = it->first;
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
         if (m == "editMessageReplyMarkup")
         {
             auto chat = n(args, "chat_id"), mid = n(args, "message_id");
-            if (!messages[chat].contains(mid))
+            if (!messages[chat].contains(mid) ||
+                arr(get(get(messages[chat][mid], "reply_markup"), "inline_keyboard")).empty())
             {
+                ++markup_rejections;
                 throw ApiError(std::string(m), 400, 400, 0);
             }
             messages[chat][mid].as_object()["reply_markup"] = args.at("reply_markup");
@@ -204,6 +247,10 @@ struct FakeApi : Api
             if (args.contains("reply_markup"))
             {
                 msg["reply_markup"] = args.at("reply_markup");
+            }
+            if (args.contains("entities"))
+            {
+                msg["entities"] = args.at("entities");
             }
             messages[chat][mid] = msg;
             latest[chat] = mid;
@@ -339,24 +386,39 @@ struct Scenario
 
     void msg(Id id, std::string_view value, Id chat = 0)
     {
-        bot.dispatch(
-            O{{"message",
-               O{{"chat", O{{"type", chat ? "supergroup" : "private"},
-                            {"id", chat ? chat : id}}},
-                 {"from", O{{"id", id},
-                            {"first_name", "Тест"}}},
-                 {"text", value}}}});
+        const auto mid = api.next_message++;
+        O message{{"message_id", mid},
+                  {"chat", O{{"type", chat ? "supergroup" : "private"}, {"id", chat ? chat : id}}},
+                  {"from", api.account(id)}, {"text", value}};
+        api.messages[chat ? chat : id][mid] = message;
+        bot.dispatch(O{{"message", message}});
     }
 
-    /// @brief Имитировать нажатие кнопки последнего либо указанного ранее отправленного сообщения.
+    /// @brief Имитировать нажатие кнопки её сообщения, а не более позднего фонового уведомления.
     void cb(Id id, std::string_view data, Id message_id = 0)
     {
-        auto msg = message_id ? api.messages.at(id).at(message_id) : api.last_message(id);
-        bot.dispatch(O{{"callback_query", O{{"id", "q"},
-                                            {"from", O{{"id", id},
-                                                       {"first_name", "Тест"}}},
-                                            {"message", msg},
-                                            {"data", data}}}});
+        auto message = message_id ? api.messages.at(id).at(message_id) : api.last_message(id);
+        if (!message_id)
+        {
+            auto contains = [&](const J& m)
+            {
+                for (const auto& row : arr(get(get(m, "reply_markup"), "inline_keyboard")))
+                {
+                    for (const auto& btn : arr(row))
+                    {
+                        if (text(btn, "callback_data") == data) return true;
+                    }
+                }
+                return false;
+            };
+            const auto current = n(s.user(id), "screen_message");
+            if (!contains(message) && current && api.messages[id].contains(current))
+            {
+                message = api.messages[id].at(current);
+            }
+        }
+        bot.dispatch(O{{"callback_query", O{{"id", "q"}, {"from", api.account(id)},
+                                            {"message", message}, {"data", data}}}});
     }
 
     /// @brief Выполнить действие по пользовательской подписи, не привязываясь к внутренней команде.
@@ -1005,10 +1067,13 @@ int main()
          {
              Scenario x;
              x.verify(50);
+             x.msg(40, "/start"); // Личный диалог сохраняется после исключения из группы.
              x.s.set("enforce", 1);
              x.bot.tick();
              CHECK(x.api.called("banChatMember", 40));
              x.verify(40);
+             CHECK(x.s.eligible(40));
+             x.msg(40, "/start");
              x.cb(40, "join");
              CHECK(x.api.called("unbanChatMember", 40));
              x.api.members[50] = "kicked";
@@ -1021,12 +1086,15 @@ int main()
          {
              Scenario x;
              x.verify(50);
+             x.msg(40, "/start"); // Личный диалог сохраняется после исключения из группы.
              x.s.set("enforce", 1);
              x.bot.tick();
              CHECK(b(x.s.user(40), "managed_ban"));
              x.event(40, "kicked", 10);
              CHECK(!b(x.s.user(40), "managed_ban"));
              x.verify(40);
+             CHECK(x.s.eligible(40));
+             x.msg(40, "/start");
              x.cb(40, "join");
              CHECK(!x.api.called("unbanChatMember", 40));
          });
@@ -1113,6 +1181,7 @@ int main()
          {
              Scenario x;
              x.verify(40);
+             x.msg(40, "/start");
              x.cb(40, "newrec");
              x.press(40, "Иное лицо");
              x.msg(40, "Проживает в квартире");
@@ -1123,7 +1192,8 @@ int main()
              auto rid = n(x.s.one("SELECT id FROM recommendations"), "id");
              x.cb(50, "accept:" + std::to_string(rid));
              CHECK(!x.s.eligible(50));
-             x.cb(40, "confirm:" + std::to_string(rid));
+             x.cb(40, "rec:" + std::to_string(rid));
+             x.press(40, "Подтвердить кандидата");
              CHECK(x.s.eligible(50));
              // Кандидат уже состоит в группе: ссылку на повторное вступление не предлагаем.
              CHECK(!exists(x.api.find_button(50, "Войти в группу")));
@@ -1207,7 +1277,7 @@ int main()
              x.msg(10, "40");
              auto after_target = n(x.api.last_message(10), "message_id");
              CHECK(after_target != mid);
-             CHECK(arr(get(get(x.api.messages[10].at(mid), "reply_markup"), "inline_keyboard")).empty());
+             CHECK(!x.api.messages[10].contains(mid));
              x.press(10, "Дом 1");
              CHECK(n(x.api.last_message(10), "message_id") == after_target);
              x.msg(10, "не квартира");
@@ -1216,8 +1286,7 @@ int main()
              x.msg(10, "137");
              auto after_apartment = n(x.api.last_message(10), "message_id");
              CHECK(after_apartment != after_target);
-             CHECK(arr(get(get(x.api.messages[10].at(after_target), "reply_markup"), "inline_keyboard")).empty
-                 ());
+             CHECK(!x.api.messages[10].contains(after_target));
              x.press(10, "ЕГРН предъявлена лично");
              x.press(10, "Подтверждаю собственника");
              CHECK(n(x.api.last_message(10), "message_id") == after_apartment);
@@ -1311,8 +1380,8 @@ int main()
              CHECK(mid != old);
              x.cb(10, "app:40", mid);
              CHECK(n(x.api.last_message(10), "message_id") != mid);
-             CHECK(x.api.messages[10].at(mid) == notice);
-             CHECK(arr(get(get(x.api.messages[10].at(old), "reply_markup"), "inline_keyboard")).empty());
+             CHECK(!x.api.messages[10].contains(mid));
+             CHECK(!x.api.messages[10].contains(old));
          });
     // Повторный вход в тот же раздел не создаёт дубликат даже при неизменном тексте.
     test("navigation_same_view_does_not_duplicate",
@@ -1515,6 +1584,7 @@ int main()
          []
          {
              Scenario x;
+             x.msg(60, "/start");
              x.verify(60);
              x.msg(60, "/start");
              x.s.set("join_link", "");
@@ -1542,7 +1612,8 @@ int main()
              x.press(50, "Подтверждаю категорию");
              x.api.members[50] = "kicked";
              x.s.execute("UPDATE users SET managed_ban=1,present=0,status='kicked' WHERE id=50");
-             x.cb(40, "confirm:" + std::to_string(rid));
+             x.cb(40, "rec:" + std::to_string(rid));
+             x.press(40, "Подтвердить кандидата");
              CHECK(x.api.last_button(50, "Войти в группу") == "join");
              x.press(50, "Войти в группу");
              CHECK(x.api.called("unbanChatMember", 50));
@@ -1591,11 +1662,11 @@ int main()
              x.press(40, "Рекомендовать человека");
              x.press(40, "Арендатор");
              auto old = x.api.last_button(40, "Подтверждаю");
-             x.api.fail = "editMessageText";
+             x.api.fail_once = "sendMessage";
              auto sent = x.api.count("sendMessage", 40);
              x.cb(40, old);
              CHECK(x.s.occupied(40) == 1);
-             CHECK(x.api.count("sendMessage", 40) == sent + 1); // Только уведомление об ошибке.
+             CHECK(x.api.count("sendMessage", 40) == sent + 2); // Неудачная доставка ссылки и диагностика.
              CHECK(text(x.api.last_message(40), "text").find("Ошибка связи") != std::string::npos);
              x.api.fail.clear();
              x.cb(40, old);
@@ -1738,6 +1809,370 @@ int main()
              auto msg = std::string(e.what());
              CHECK(msg.find("libcurl=60") != msg.npos);
              CHECK(msg.find("https://") == msg.npos);
+         });
+    // Повторный запрос статуса не оставляет историю команд и ответов, а навигация не теряется.
+    test("status_navigation_and_private_history_cleanup",
+         []
+         {
+             Scenario x;
+             x.msg(10, "/start");
+             for (int i = 0; i < 5; ++i)
+             {
+                 x.msg(10, "/status");
+                 CHECK(x.api.last_button(10, "Главное меню") == "menu");
+                 CHECK(x.api.messages[10].size() == 1);
+                 CHECK(x.api.count("editMessageReplyMarkup", 10) == 0);
+             }
+             x.press(10, "Главное меню");
+             x.press(10, "Администрирование");
+             x.press(10, "Состояние");
+             CHECK(exists(x.api.find_button(10, "Назад")));
+             x.press(10, "Назад");
+             CHECK(text(x.api.last_message(10), "text").starts_with("Администрирование"));
+             CHECK(x.api.messages[10].size() == 1);
+             CHECK(x.api.markup_rejections == 0);
+             x.msg(40, "Текст группы", -100123);
+             CHECK(x.api.messages[-100123].size() == 1);
+         });
+    // После перезапуска контроллер знает ID предыдущего экрана и удаляет его при новом вводе.
+    test("screen_cleanup_survives_bot_restart",
+         []
+         {
+             Scenario x;
+             x.msg(10, "/start");
+             const auto previous = n(x.s.user(10), "screen_message");
+             Bot restarted(test_config(), x.api, x.s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}});
+             restarted.validate_group();
+             const auto input = x.api.next_message++;
+             O message{{"message_id", input}, {"chat", O{{"id", 10}, {"type", "private"}}},
+                       {"from", x.api.account(10)}, {"text", "/status"}};
+             x.api.messages[10][input] = message;
+             restarted.dispatch(O{{"message", message}});
+             CHECK(!x.api.messages[10].contains(previous));
+             CHECK(!x.api.messages[10].contains(input));
+             CHECK(x.api.messages[10].size() == 1);
+         });
+    // Ограничение Telegram на удаление старых сообщений не оставляет рабочие кнопки прежнего экрана.
+    test("screen_delete_denied_disables_old_keyboard",
+         []
+         {
+             Scenario x;
+             x.msg(10, "/start");
+             const auto previous = n(x.s.user(10), "screen_message");
+             x.api.delete_denied = true;
+             x.msg(10, "/status");
+             CHECK(x.api.messages[10].contains(previous));
+             CHECK(arr(get(get(x.api.messages[10].at(previous), "reply_markup"), "inline_keyboard")).empty());
+             CHECK(x.api.last_button(10, "Главное меню") == "menu");
+             CHECK(x.api.markup_rejections == 0);
+         });
+    // Сетевой отказ удаления не отменяет доставленный экран; очередь повторяет удаление после паузы.
+    test("screen_cleanup_retries_after_transport_failure",
+         []
+         {
+             Scenario x;
+             x.msg(10, "/start");
+             const auto previous = n(x.s.user(10), "screen_message");
+             x.api.fail = "deleteMessage";
+             const auto input = x.api.next_message;
+             x.msg(10, "/status");
+             CHECK(x.api.messages[10].contains(previous));
+             CHECK(n(x.s.one("SELECT COUNT(*) AS cnt FROM message_cleanup"), "cnt") == 2);
+             CHECK(x.api.last_button(10, "Главное меню") == "menu");
+             x.api.fail.clear();
+             x.t += 31;
+             x.bot.tick();
+             CHECK(!x.api.messages[10].contains(previous));
+             CHECK(!x.api.messages[10].contains(input));
+             CHECK(n(x.s.one("SELECT COUNT(*) AS cnt FROM message_cleanup"), "cnt") == 0);
+             CHECK(x.api.messages[10].contains(n(x.s.user(10), "screen_message")));
+         });
+    // Вариант А: выход прекращает только незавершённые приглашения и предложения смены категории.
+    test("sponsor_departure_preserves_active_recommendations",
+         []
+         {
+             Registry r;
+             const auto active = r.recommend(2);
+             r.s.change_rec(1, active, "child");
+             const auto [open, token] = r.s.new_invite(1, "relative");
+             r.reg(3);
+             const auto [claimed, token2] = r.s.new_invite(1, "tenant");
+             r.s.claim(3, token2);
+             r.s.accept(3, claimed);
+             r.s.membership(1, false, "left");
+             CHECK(r.s.eligible(1));
+             CHECK(r.s.eligible(2));
+             CHECK(!r.s.can_recommend(1));
+             CHECK(text(r.s.rec(active), "status") == "active");
+             CHECK(text(r.s.rec(active), "pending_category").empty());
+             CHECK(text(r.s.rec(open), "status") == "revoked");
+             CHECK(text(r.s.rec(claimed), "status") == "revoked");
+             CHECK(r.s.occupied(1) == 1);
+             rejected([&] { r.s.new_invite(1, "tenant"); });
+             rejected([&] { r.s.confirm(1, claimed); });
+             rejected([&] { r.s.change_rec(1, active, "child"); });
+             r.s.membership(1, true, "member");
+             CHECK(r.s.can_recommend(1));
+             CHECK(text(r.s.rec(claimed), "status") == "revoked");
+             rejected([&] { r.s.claim(3, token); });
+         });
+    // Событие выхода может задержаться: проверка перед окончательным нажатием обязательна.
+    test("sponsor_membership_rechecked_before_invitation",
+         []
+         {
+             Scenario x;
+             x.verify(40);
+             x.msg(40, "/start");
+             x.press(40, "Рекомендовать человека");
+             x.press(40, "Арендатор");
+             auto old = x.api.last_button(40, "Подтверждаю");
+             x.api.members[40] = "left";
+             x.cb(40, old);
+             CHECK(x.s.occupied(40) == 0);
+             CHECK(n(x.s.user(40), "present") == 0);
+             CHECK(text(x.s.flow(40), "step").empty());
+             CHECK(x.s.eligible(40));
+             x.msg(40, "/start");
+             CHECK(!exists(x.api.find_button(40, "Рекомендовать человека")));
+             x.api.members[40] = "member";
+             x.msg(40, "/start");
+             CHECK(exists(x.api.find_button(40, "Рекомендовать человека")));
+             x.press(40, "Рекомендовать человека");
+             x.press(40, "Арендатор");
+             x.api.fail = "getChatMember";
+             x.press(40, "Подтверждаю");
+             CHECK(x.s.occupied(40) == 0);
+             CHECK(text(x.s.flow(40), "step") == "pledge");
+         });
+    // Приглашение не принимается, если поручитель покинул группу, а событие ещё не обработано.
+    test("claim_checks_live_sponsor_membership",
+         []
+         {
+             Scenario x;
+             x.verify(40);
+             const auto [rid, token] = x.s.new_invite(40, "tenant");
+             x.api.members[40] = "left";
+             x.msg(50, "/start r_" + token);
+             x.press(50, "Согласен, продолжить");
+             CHECK(text(x.s.rec(rid), "status") == "revoked");
+             CHECK(!n(x.s.rec(rid), "candidate"));
+             CHECK(!x.s.eligible(50));
+         });
+    // Ограниченный пользователь считается участником только по флагу is_member Telegram.
+    test("restricted_sponsor_membership",
+         []
+         {
+             Scenario x;
+             x.verify(40);
+             x.api.members[40] = "restricted";
+             x.api.restricted_members.insert(40);
+             x.msg(40, "/start");
+             CHECK(exists(x.api.find_button(40, "Рекомендовать человека")));
+             x.press(40, "Рекомендовать человека");
+             x.press(40, "Арендатор");
+             x.api.restricted_members.clear();
+             x.press(40, "Подтверждаю");
+             CHECK(!x.s.occupied(40));
+             CHECK(!x.s.can_recommend(40));
+         });
+    // Имя сохраняется после согласия, разрешается без учёта регистра и сверяется с живым аккаунтом.
+    test("manual_username_resolution_and_reassignment",
+         []
+         {
+             Scenario x;
+             x.api.usernames[40] = "neighbor_test";
+             x.msg(40, "/start");
+             CHECK(text(x.s.user(40), "username").empty());
+             x.press(40, "Согласен, продолжить");
+             CHECK(text(x.s.user(40), "username") == "neighbor_test");
+             x.msg(10, "/start");
+             x.cb(10, "manual");
+             x.msg(10, "@NEIGHBOR_TEST");
+             CHECK(n(x.s.flow(10), "target") == 40);
+             x.press(10, "Назад");
+             x.api.usernames[40] = "changed_test";
+             x.msg(10, "@neighbor_test");
+             CHECK(text(x.s.flow(10), "step") == "manual_target");
+             CHECK(text(x.s.user(40), "username") == "changed_test");
+             CHECK(!exists(x.s.owner(40)));
+             x.msg(10, "@changed_test");
+             CHECK(n(x.s.flow(10), "target") == 40);
+         });
+    // Штатный выбор Telegram привязан к редакции диалога и не подменяет подтверждение документов.
+    test("manual_native_user_picker",
+         []
+         {
+             Scenario x;
+             x.msg(10, "/start");
+             x.cb(10, "manual");
+             x.press(10, "Выбрать пользователя");
+             const auto request = n(x.s.flow(10), "request_id");
+             CHECK(text(x.s.flow(10), "step") == "manual_pick");
+             const auto picker = x.api.last_message(10);
+             const auto& kb = arr(get(get(picker, "reply_markup"), "keyboard"));
+             CHECK(!kb.empty());
+             CHECK(n(get(arr(kb.front()).front(), "request_users"), "request_id") == request);
+             auto share = [&](Id req, Id target)
+             {
+                 const auto mid = x.api.next_message++;
+                 O msg{{"message_id", mid}, {"chat", O{{"id", 10}, {"type", "private"}}},
+                       {"from", x.api.account(10)},
+                       {"users_shared", O{{"request_id", req}, {"users", A{O{{"user_id", target}}}}}}};
+                 x.api.messages[10][mid] = msg;
+                 x.bot.dispatch(O{{"message", msg}});
+             };
+             share(request + 1, 40);
+             CHECK(text(x.s.flow(10), "step") == "manual_pick");
+             share(request, 40);
+             CHECK(text(x.s.flow(10), "step") == "manual_house");
+             CHECK(n(x.s.flow(10), "target") == 40);
+             CHECK(!exists(x.s.owner(40)));
+             CHECK(x.api.messages[10].size() == 1);
+             CHECK(std::any_of(x.api.calls.begin(), x.api.calls.end(), [](const auto& call)
+             {
+                 return call.first == "sendMessage" && b(get(call.second, "reply_markup"), "remove_keyboard");
+             }));
+             x.press(10, "Дом 1");
+             x.msg(10, "137");
+             x.press(10, "ЕГРН предъявлена лично");
+             x.press(10, "Подтверждаю собственника");
+             CHECK(x.s.eligible(40));
+         });
+    // Пользовательские имена не интерпретируются как разметка; ссылки привязаны к ID, а не к псевдониму.
+    test("profile_links_in_owner_registry",
+         []
+         {
+             Scenario x;
+             x.api.names[40] = "Имя <тест> 😀";
+             x.api.usernames[40] = "neighbor_test";
+             x.verify(40);
+             x.msg(10, "/owners");
+             const auto msg = x.api.last_message(10);
+             CHECK(text(msg, "text").find("Имя <тест> 😀 (@neighbor_test)") != std::string::npos);
+             const auto& entities = arr(get(msg, "entities"));
+             CHECK(entities.size() == 1);
+             CHECK(text(entities.front(), "url") == "tg://user?id=40");
+             CHECK(n(entities.front(), "offset") == 14);
+             CHECK(n(entities.front(), "length") == 30);
+             CHECK(x.api.last_button(10, "Главное меню") == "menu");
+         });
+    // Только известные идемпотентные отказы трактуются как успех, а retry_after не теряется.
+    test("telegram_idempotent_cleanup_and_retry_after",
+         []
+         {
+             CHECK(decode_telegram_response("editMessageReplyMarkup", 400,
+                 R"({"ok":false,"error_code":400,"description":"Bad Request: message is not modified"})").as_bool());
+             CHECK(decode_telegram_response("deleteMessage", 400,
+                 R"({"ok":false,"error_code":400,"description":"Bad Request: message to delete not found"})").as_bool());
+             try
+             {
+                 decode_telegram_response("editMessageReplyMarkup", 400,
+                     R"({"ok":false,"error_code":400,"description":"secret test"})");
+                 CHECK(false);
+             }
+             catch (const ApiError& e)
+             {
+                 CHECK(e.api == 400);
+                 CHECK(std::string(e.what()).find("secret test") == std::string::npos);
+             }
+             try
+             {
+                 decode_telegram_response("getUpdates", 429,
+                     R"({"ok":false,"error_code":429,"parameters":{"retry_after":123}})");
+                 CHECK(false);
+             }
+             catch (const ApiError& e)
+             {
+                 CHECK(e.retry_after == 123);
+                 CHECK(api_retry_delay(e, 3) == 123);
+             }
+         });
+    // Миграция реального формата схемы 1 не лишает доступа действующих участников.
+    test("migration_v1_preserves_access_and_cancels_unfinished_invites",
+         []
+         {
+             auto dir = std::filesystem::temp_directory_path() / ("jk_migrate_" + random_hex(6));
+             std::filesystem::create_directories(dir);
+             struct Clean
+             {
+                 std::filesystem::path p;
+                 ~Clean()
+                 {
+                     std::error_code ec;
+                     std::filesystem::remove_all(p, ec);
+                 }
+             } clean{dir};
+             const auto file = dir / "registry.sqlite3";
+             {
+                 sqlite3* raw = nullptr;
+                 const auto path = file.u8string();
+                 const auto rc = sqlite3_open(std::string(path.begin(), path.end()).c_str(), &raw);
+                 std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+                 CHECK(rc == SQLITE_OK);
+                 // Исходная схема до патча №14, без новых полей и очереди очистки.
+                 CHECK(sqlite3_exec(db.get(), R"SQL(
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL DEFAULT 0,
+    consent_at INTEGER, is_bot INTEGER NOT NULL DEFAULT 0,
+    present INTEGER NOT NULL DEFAULT -1, status TEXT NOT NULL DEFAULT '',
+    blocked INTEGER NOT NULL DEFAULT 0, managed_ban INTEGER NOT NULL DEFAULT 0,
+    legacy INTEGER NOT NULL DEFAULT 0, grace_until INTEGER NOT NULL DEFAULT 0, join_pending INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER NOT NULL DEFAULT 0, flow TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS applications(
+    user_id INTEGER PRIMARY KEY REFERENCES users(id), house TEXT NOT NULL, apartment TEXT NOT NULL,
+    method TEXT NOT NULL, submitted INTEGER NOT NULL, status TEXT NOT NULL, reviewed_by INTEGER, revision INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS owners(
+    user_id INTEGER PRIMARY KEY REFERENCES users(id), house TEXT NOT NULL, apartment TEXT NOT NULL,
+    method TEXT NOT NULL, doc_date TEXT, verified_by INTEGER NOT NULL, verified_at INTEGER NOT NULL,
+    expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS recommendations(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, sponsor INTEGER NOT NULL REFERENCES users(id),
+    candidate INTEGER REFERENCES users(id), category TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+    token_hash TEXT UNIQUE, invite_expires INTEGER NOT NULL, status TEXT NOT NULL,
+    accepted INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL DEFAULT 0,
+    pending_category TEXT, pending_reason TEXT, pending_revision INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS rec_sponsor ON recommendations(sponsor, status);
+CREATE INDEX IF NOT EXISTS rec_candidate ON recommendations(candidate, status);
+CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+    actor INTEGER NOT NULL, action TEXT NOT NULL, subject INTEGER, details TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS notices(key TEXT NOT NULL, user_id INTEGER NOT NULL,
+    PRIMARY KEY(key,user_id));
+PRAGMA user_version=1;
+
+INSERT INTO settings VALUES ('owner_days','300');
+INSERT INTO users(id,name,started,consent_at,present,status) VALUES
+ (1,'Собственник',1,1,0,'left'),(2,'Сосед',1,1,1,'member'),(3,'Кандидат',1,1,0,'left');
+INSERT INTO owners(user_id,house,apartment,method,verified_by,verified_at,expires)
+ VALUES(1,'1','137','personal',99,1,2000000000);
+INSERT INTO recommendations(id,sponsor,candidate,category,token_hash,invite_expires,status,accepted,expires,pending_category,created)
+ VALUES(1,1,2,'tenant',NULL,2000000000,'active',1,2000000000,'child',1),
+ (2,1,NULL,'relative','open_hash',2000000000,'open',0,0,NULL,1),
+ (3,1,3,'relative','claimed_hash',2000000000,'claimed',1,0,NULL,1);
+INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
+)SQL", nullptr, nullptr, nullptr) == SQLITE_OK);
+             }
+             for (int i = 0; i < 2; ++i)
+             {
+                 Store s(file, test_time);
+                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 2);
+                 CHECK(s.eligible(1));
+                 CHECK(s.eligible(2));
+                 CHECK(!s.can_recommend(1));
+                 CHECK(text(s.user(1), "name") == "Собственник");
+                 CHECK(text(s.user(1), "username").empty());
+                 CHECK(text(s.rec(1), "status") == "active");
+                 CHECK(text(s.rec(1), "pending_category").empty());
+                 CHECK(text(s.rec(2), "status") == "revoked");
+                 CHECK(text(s.rec(3), "status") == "revoked");
+                 CHECK(text(s.rec(2), "token_hash").empty());
+                 CHECK(text(s.rec(3), "token_hash").empty());
+                 CHECK(s.setting("owner_days") == "300");
+                 CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM audit WHERE action='test'"), "cnt") == 1);
+                 CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM message_cleanup"), "cnt") == 0);
+                 CHECK(text(s.one("PRAGMA integrity_check"), "integrity_check") == "ok");
+             }
          });
     std::cout << "Passed: " << passed << ", failed: " << failed << '\n';
     return failed ? 1 : 0;

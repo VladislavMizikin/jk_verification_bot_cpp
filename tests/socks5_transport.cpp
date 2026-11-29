@@ -6,7 +6,7 @@
  * Имитация намеренно отклоняет CONNECT до TLS: настоящий токен не используется.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #include "telegram.hpp"
@@ -53,9 +53,10 @@ class TestProxy
     void finish()
     {
         Error ignored;
-        timer_.cancel(ignored);
         acceptor_.close(ignored);
         socket_.close(ignored);
+        // Перегрузка cancel(error_code&) удалена в новых версиях Boost.Asio.
+        timer_.cancel();
     }
 
     /// @brief Проверить адрес назначения: SOCKS5 ATYP=DOMAIN и HTTPS-порт 443.

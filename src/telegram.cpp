@@ -7,7 +7,7 @@
  * и содержимого ответов. Не принимает решений о допуске пользователей.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #include "telegram.hpp"
@@ -16,6 +16,7 @@
 #include <curl/curl.h>
 #include <algorithm>
 #include <memory>
+#include <limits>
 #include <regex>
 
 namespace jk
@@ -41,6 +42,15 @@ ApiError::ApiError(std::string method, int h, int a, int c, int retry, std::stri
     : std::runtime_error(error_text(std::move(method), h, a, c, stage)), http(h), api(a), transport(c),
       retry_after(retry)
 {
+}
+
+int api_retry_delay(const ApiError& error, int minimum)
+{
+    if (error.http == 429 || error.api == 429)
+    {
+        return std::max(minimum, error.retry_after);
+    }
+    return std::clamp(error.retry_after, minimum, 60);
 }
 
 /**
@@ -116,6 +126,12 @@ J Telegram::call(std::string_view method, O args)
     if (!std::regex_match(m, std::regex("[A-Za-z]+")))
     {
         throw std::runtime_error("Некорректное имя метода API.");
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < retry_not_before_)
+    {
+        const auto delay = std::chrono::ceil<std::chrono::seconds>(retry_not_before_ - now).count();
+        throw ApiError(m, 429, 429, 0, static_cast<int>(delay), "ожидание retry_after");
     }
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl)
@@ -219,6 +235,24 @@ J Telegram::call(std::string_view method, O args)
         }
         throw ApiError(m, int(http), 0, r, 0, stage);
     }
+    try
+    {
+        return decode_telegram_response(method, int(http), body);
+    }
+    catch (const ApiError& e)
+    {
+        if (e.http == 429 || e.api == 429)
+        {
+            retry_not_before_ = std::chrono::steady_clock::now() +
+                std::chrono::seconds(api_retry_delay(e, 3));
+        }
+        throw;
+    }
+}
+
+J decode_telegram_response(std::string_view method, int http, std::string_view body)
+{
+    const std::string m(method);
     boost::system::error_code ec;
     auto obj = json::parse(body, ec);
     if (ec || !obj.is_object())
@@ -227,16 +261,24 @@ J Telegram::call(std::string_view method, O args)
     }
     // Telegram отклоняет редактирование, если текст и кнопки уже совпадают. Это успешное
     // отображение нужного экрана, а не повод отправлять его ещё раз. Описание в журнал не выводим.
-    if (method == "editMessageText" && http == 400 && n(obj, "error_code") == 400 &&
+    if ((method == "editMessageText" || method == "editMessageReplyMarkup") && http == 400 && n(obj, "error_code") == 400 &&
         text(obj, "description").starts_with("Bad Request: message is not modified"))
+    {
+        return true;
+    }
+    // Уже удалённое сообщение удовлетворяет операции очистки, в том числе после повторной доставки.
+    if (method == "deleteMessage" && http == 400 && n(obj, "error_code") == 400 &&
+        text(obj, "description") == "Bad Request: message to delete not found")
     {
         return true;
     }
     // Успех HTTP сам по себе не означает успех метода Telegram: проверяем структуру ответа.
     if (http < 200 || http >= 300 || !b(obj, "ok") || !obj.as_object().contains("result"))
     {
-        throw ApiError(m, int(http), int(n(obj, "error_code")), 0,
-                       int(n(get(obj, "parameters"), "retry_after")), "запрос отклонён");
+        const auto api_code = int(n(obj, "error_code"));
+        const auto delay = int(std::clamp<Id>(n(get(obj, "parameters"), "retry_after"), 0,
+                                             std::numeric_limits<int>::max()));
+        throw ApiError(m, int(http), api_code, 0, delay, "запрос отклонён");
     }
     return get(obj, "result");
 }

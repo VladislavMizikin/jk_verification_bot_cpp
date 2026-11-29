@@ -7,7 +7,7 @@
  * история отозванных записей сохраняется. Хранилище не выполняет сетевые запросы.
  *
  * @author Мизикин Владислав
- * @date 27.11.2026
+ * @date 29.11.2026
  */
 
 #include "store.hpp"
@@ -66,7 +66,10 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGE
     actor INTEGER NOT NULL, action TEXT NOT NULL, subject INTEGER, details TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS notices(key TEXT NOT NULL, user_id INTEGER NOT NULL,
     PRIMARY KEY(key,user_id));
-PRAGMA user_version=1;
+CREATE TABLE IF NOT EXISTS message_cleanup(user_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+    inline_keyboard INTEGER NOT NULL, retry_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(user_id,message_id));
+
 )SQL";
 
 /// @brief Преобразовать код SQLite в исключение без вывода SQL и значений параметров.
@@ -144,13 +147,32 @@ Store::Store(const std::filesystem::path& file, std::function<Id()> clock) : clo
         check(sqlite3_exec(db_, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;",
                            nullptr, nullptr, nullptr),
               db_);
-        // Не открываем неизвестную схему под видом текущей: автоматической миграции пока нет.
+        // Схема 2 дополняет прежний реестр; основания допуска и журнал не пересоздаются.
         auto v = n(one("PRAGMA user_version"), "user_version");
-        if (v != 0 && v != 1)
+        if (v < 0 || v > 2)
         {
             throw std::runtime_error("Неподдерживаемая версия базы.");
         }
-        check(sqlite3_exec(db_, schema, nullptr, nullptr, nullptr), db_);
+        {
+            Tx tx(*this);
+            check(sqlite3_exec(db_, schema, nullptr, nullptr, nullptr), db_);
+            if (v < 2)
+            {
+                execute("ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''");
+                execute("ALTER TABLE users ADD COLUMN screen_message INTEGER NOT NULL DEFAULT 0");
+                execute("ALTER TABLE users ADD COLUMN screen_kind INTEGER NOT NULL DEFAULT 0");
+                execute("ALTER TABLE users ADD COLUMN feedback_message INTEGER NOT NULL DEFAULT 0");
+                execute("ALTER TABLE recommendations ADD COLUMN invite_message INTEGER NOT NULL DEFAULT 0");
+                execute("CREATE INDEX IF NOT EXISTS users_username ON users(username COLLATE NOCASE)");
+                execute("UPDATE recommendations SET status='revoked',token_hash=NULL,"
+                        "pending_category=NULL,pending_reason=NULL WHERE status IN ('open','claimed') "
+                        "AND sponsor IN (SELECT id FROM users WHERE present=0)");
+                execute("UPDATE recommendations SET pending_category=NULL,pending_reason=NULL "
+                        "WHERE status='active' AND sponsor IN (SELECT id FROM users WHERE present=0)");
+                execute("PRAGMA user_version=2");
+            }
+            tx.commit();
+        }
         // При перезапуске не перезаписываем сроки, изменённые владельцем.
         for (const auto& kv : defaults)
         {
@@ -309,9 +331,19 @@ Id Store::observe(const J& u, bool started)
     {
         name = "";
     }
-    execute("UPDATE users SET is_bot=?,started=MAX(started,?),name=CASE WHEN consent_at IS NOT NULL AND ? "
-            "THEN ? ELSE name END WHERE id=?",
-            {b(u, "is_bot"), started, started, name, uid});
+    // Объект User из Telegram — источник актуального имени. Отсутствующий username
+    // после полного наблюдения означает, что старый псевдоним использовать нельзя.
+    auto username = text(u, "username");
+    if (username.size() > 32 || username.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos)
+    {
+        username.clear();
+    }
+    const bool profile = get(u, "first_name").is_string();
+    execute("UPDATE users SET is_bot=?,started=MAX(started,?),"
+            "name=CASE WHEN consent_at IS NOT NULL AND ? THEN ? ELSE name END,"
+            "username=CASE WHEN consent_at IS NOT NULL AND ? THEN ? ELSE username END WHERE id=?",
+            {b(u, "is_bot"), started, profile, name, profile, username, uid});
     return uid;
 }
 
@@ -339,10 +371,44 @@ void Store::flow(Id uid, const J& j)
 
 void Store::membership(Id uid, bool p, std::string_view status)
 {
+    // При импорте снимка работаем в уже открытой транзакции. При отдельном событии
+    // членство и прекращение незавершённых приглашений фиксируются атомарно.
+    std::unique_ptr<Tx> tx;
+    if (sqlite3_get_autocommit(db_))
+    {
+        tx = std::make_unique<Tx>(*this);
+    }
     ensure(uid);
     execute("UPDATE users SET present=?,status=?,join_pending=CASE WHEN ? THEN 0 ELSE join_pending "
             "END,legacy=CASE WHEN ? THEN legacy ELSE 0 END WHERE id=?",
             {p, status, p, p, uid});
+    if (!p)
+    {
+        for (const auto& r : all("SELECT id,candidate FROM recommendations WHERE sponsor=? "
+                                 "AND status IN ('open','claimed')", {uid}))
+        {
+            execute("UPDATE recommendations SET status='revoked',token_hash=NULL,"
+                    "pending_category=NULL,pending_reason=NULL WHERE id=?", {n(r, "id")});
+            audit(0, "invitation_sponsor_left", n(r, "candidate"), std::to_string(n(r, "id")));
+        }
+        // Действующие рекомендации сохраняем (вариант А); незавершённая смена категории отменяется.
+        execute("UPDATE recommendations SET pending_category=NULL,pending_reason=NULL "
+                "WHERE sponsor=? AND status='active'", {uid});
+        auto step = text(flow(uid), "step");
+        if (step == "category" || step == "reason" || step == "pledge")
+        {
+            flow(uid, O{});
+        }
+    }
+    if (tx)
+    {
+        tx->commit();
+    }
+}
+
+bool Store::can_recommend(Id uid)
+{
+    return exists(active_owner(uid)) && n(user(uid), "present") == 1;
 }
 
 J Store::owner(Id uid)
@@ -505,7 +571,7 @@ std::pair<Id, std::string> Store::new_invite(Id uid, std::string_view c, std::st
 {
     reason = check_category(c, std::move(reason));
     Tx tx(*this);
-    if (!exists(active_owner(uid)))
+    if (!can_recommend(uid))
     {
         throw RuleError("Рекомендовать может только подтверждённый собственник.");
     }
@@ -543,7 +609,7 @@ Id Store::claim_digest(Id uid, std::string_view hash)
     auto sponsor = n(r, "sponsor"), rid = n(r, "id");
     if (!exists(get(u, "consent_at")) || b(u, "blocked") || b(u, "is_bot") ||
         (status != "open" && status != "claimed") || n(r, "invite_expires") <= time() ||
-        !exists(active_owner(sponsor)))
+        !can_recommend(sponsor))
     {
         throw RuleError("Приглашение недействительно или истекло.");
     }
@@ -574,7 +640,7 @@ Id Store::accept(Id uid, Id rid)
     auto r = rec(rid);
     auto sponsor = n(r, "sponsor");
     if (n(r, "candidate") != uid || text(r, "status") != "claimed" || n(r, "invite_expires") <= time() ||
-        !exists(active_owner(sponsor)) || b(user(uid), "blocked") || b(user(uid), "is_bot"))
+        !can_recommend(sponsor) || b(user(uid), "blocked") || b(user(uid), "is_bot"))
     {
         throw RuleError("Приглашение недоступно.");
     }
@@ -592,7 +658,7 @@ Id Store::confirm(Id uid, Id rid)
     auto candidate = n(r, "candidate");
     auto u = user(candidate);
     if (n(r, "sponsor") != uid || text(r, "status") != "claimed" || !b(r, "accepted") ||
-        n(r, "invite_expires") <= time() || !exists(active_owner(uid)) || !exists(get(u, "consent_at")) ||
+        n(r, "invite_expires") <= time() || !can_recommend(uid) || !exists(get(u, "consent_at")) ||
         b(u, "blocked") || b(u, "is_bot"))
     {
         throw RuleError("Нет действующего подтверждения кандидата.");
@@ -629,7 +695,7 @@ void Store::renew_rec(Id uid, Id rid)
     Tx tx(*this);
     auto r = rec(rid);
     auto e = n(r, "expires");
-    if (n(r, "sponsor") != uid || text(r, "status") != "active" || !exists(active_owner(uid)) ||
+    if (n(r, "sponsor") != uid || text(r, "status") != "active" || !can_recommend(uid) ||
         e <= time() || e > time() + 30 * DAY)
     {
         throw RuleError("Продление доступно в последние 30 дней действия рекомендации.");
@@ -645,7 +711,7 @@ Id Store::change_rec(Id uid, Id rid, std::string_view c, std::string reason)
     Tx tx(*this);
     auto r = rec(rid);
     if (n(r, "sponsor") != uid || text(r, "status") != "active" || n(r, "expires") <= time() ||
-        !exists(active_owner(uid)))
+        !can_recommend(uid))
     {
         throw RuleError("Рекомендация недоступна.");
     }
@@ -664,7 +730,7 @@ void Store::decide_change(Id uid, Id rid, Id revision, bool agree)
     auto r = rec(rid);
     if (n(r, "candidate") != uid || text(r, "status") != "active" || text(r, "pending_category").empty() ||
         n(r, "pending_revision") != revision || n(r, "expires") <= time() ||
-        !exists(active_owner(n(r, "sponsor"))))
+        !can_recommend(n(r, "sponsor")))
     {
         throw RuleError("Нет действующего предложения.");
     }

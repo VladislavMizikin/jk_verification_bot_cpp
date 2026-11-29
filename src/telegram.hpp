@@ -7,12 +7,13 @@
  * секретный URL в диагностических сообщениях не используется.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #pragma once
 
 #include "config.hpp"
+#include <chrono>
 
 namespace jk
 {
@@ -26,6 +27,12 @@ struct ApiError : std::runtime_error
     ApiError(std::string method, int http_code, int api_code, int curl_code, int retry = 0,
              std::string stage = {});
 };
+
+/// @brief Задержка повтора: для 429 соблюдает retry_after без обрезки до 60 секунд.
+int api_retry_delay(const ApiError& error, int minimum);
+
+/// @brief Проверить JSON-ответ Telegram без сетевого обмена; возвращает result или безопасную ошибку.
+J decode_telegram_response(std::string_view method, int http, std::string_view body);
 
 /// @brief Абстракция синхронных вызовов Bot API для реального транспорта и имитации в испытаниях.
 class Api
@@ -54,6 +61,8 @@ class Telegram final : public Api
     std::string socks5_proxy_;
     /// @brief Секреты прокси; не включаются в URL и диагностику.
     Socks5Auth socks5_auth_;
+    /// @brief Монотонная граница запрета новых запросов после ответа Telegram 429.
+    std::chrono::steady_clock::time_point retry_not_before_{};
 
 public:
     // Системное хранилище Windows подключается только по явному запросу.

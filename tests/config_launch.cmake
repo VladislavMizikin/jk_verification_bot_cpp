@@ -1,5 +1,5 @@
 # Проверка переносимого запуска без сети, токенов и реальных пользовательских данных.
-# Автор: Мизикин Владислав. Дата: 28.11.2026.
+# Автор: Мизикин Владислав. Дата: 29.11.2026.
 cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED BOT OR NOT EXISTS "${BOT}")
     message(FATAL_ERROR "Не найден исполняемый файл jk_bot.")
@@ -96,9 +96,25 @@ foreach(auth IN ITEMS "" "user\n" "user\n\n" "user\npass\nthird\n" "user\nwrong 
     expect_error("socks5.auth" "${root}/local" "${home}" "${root}/local"
                  --local-config --require-socks5 --check)
 endforeach()
-file(WRITE "${local}/socks5.auth" "proxy-test\r\nsecret-test\r\n")
-expect_error("TELEGRAM_BOT_TOKEN" "${root}/local" "${home}" "${root}/local"
-             --local-config --require-socks5 --check)
+# Явно задаём окончания строк: запись в текстовом режиме на Windows
+# может повторно преобразовать уже сформированную последовательность CRLF.
+foreach(line_ending IN ITEMS LF CRLF)
+    if(line_ending STREQUAL "LF")
+        set(eol "\n")
+    else()
+        set(eol "\r\n")
+    endif()
+    file(CONFIGURE OUTPUT "${local}/socks5.auth" CONTENT "proxy-test\nsecret-test\n"
+         @ONLY NEWLINE_STYLE ${line_ending})
+    # Проверяем именно записанные байты, чтобы отказ генератора не выдавать за отказ бота.
+    string(HEX "proxy-test${eol}secret-test${eol}" expected_hex)
+    file(READ "${local}/socks5.auth" actual_hex HEX)
+    if(NOT actual_hex STREQUAL expected_hex)
+        message(FATAL_ERROR "Не удалось сформировать тестовый socks5.auth с окончаниями ${line_ending}.")
+    endif()
+    expect_error("TELEGRAM_BOT_TOKEN" "${root}/local" "${home}" "${root}/local"
+                 --local-config --require-socks5 --check)
+endforeach()
 file(WRITE "${local}/config.json" "${valid}")
 expect_error("socks5.auth" "${root}/local" "${home}" "${root}/local" --local-config --check)
 expect_error("База ещё не создана" "${root}/local" "${home}" "${root}/local"

@@ -8,7 +8,7 @@
  * выполняются через Api. Документы ЕГРН через бота не принимаются.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #include "bot.hpp"
@@ -149,6 +149,19 @@ std::string safe_text(std::string s)
     }
     return s.substr(0, idx) + "…";
 }
+/// @brief Длина строки в кодовых единицах UTF-16 для смещений MessageEntity Telegram.
+Id utf16_size(std::string_view value)
+{
+    Id size = 0;
+    for (unsigned char c : value)
+    {
+        if ((c & 0xc0) != 0x80)
+        {
+            size += c >= 0xf0 ? 2 : 1;
+        }
+    }
+    return size;
+}
 } // namespace
 Bot::Bot(Config cfg, Api& api, Store& store, J me)
     : cfg_(std::move(cfg)), api_(api), s_(store), me_(std::move(me))
@@ -163,7 +176,7 @@ Bot::Bot(Config cfg, Api& api, Store& store, J me)
     start_url_ = "https://t.me/" + text(me_, "username");
 }
 
-O Bot::message_args(Id uid, std::string msg, A rows)
+O Bot::message_args(Id uid, ScreenText msg, A rows)
 {
     // Одинаковая фильтрация в меню, подтверждениях и фоновых уведомлениях.
     // Членство проверяем только при наличии кнопки входа; при сбое оставляем проверку доступа.
@@ -207,22 +220,141 @@ O Bot::message_args(Id uid, std::string msg, A rows)
         }
     }
     O args{{"chat_id", uid},
-           {"text", safe_text(std::move(msg))},
+           {"text", safe_text(std::move(msg.body))},
            {"link_preview_options", O{{"is_disabled", true}}}};
     if (!keyboard.empty())
     {
         args["reply_markup"] = O{{"inline_keyboard", std::move(keyboard)}};
     }
+    const auto length = utf16_size(text(args, "text"));
+    A entities;
+    for (const auto& entity : msg.entities)
+    {
+        if (n(entity, "offset") + n(entity, "length") <= length)
+        {
+            entities.push_back(entity);
+        }
+    }
+    if (!entities.empty())
+    {
+        args["entities"] = std::move(entities);
+    }
     return args;
 }
 
-void Bot::send(Id uid, std::string msg, A rows)
+bool Bot::erase_message(Id uid, Id mid, bool keyboard)
 {
-    const bool protected_invite = msg.find(start_url_ + "?start=r_") != std::string::npos;
+    if (uid <= 0 || mid <= 0)
+    {
+        return true;
+    }
+    // Храним только идентификаторы. Сетевой отказ не должен превращать устаревший
+    // экран в вечное сообщение; очередь переживает перезапуск приложения.
+    s_.execute("INSERT INTO message_cleanup(user_id,message_id,inline_keyboard) VALUES(?,?,?) "
+               "ON CONFLICT(user_id,message_id) DO UPDATE SET "
+               "inline_keyboard=MAX(inline_keyboard,excluded.inline_keyboard)", {uid, mid, keyboard});
+    const auto finish = [&]
+    {
+        s_.execute("DELETE FROM message_cleanup WHERE user_id=? AND message_id=?", {uid, mid});
+        return true;
+    };
+    const auto defer = [&](const ApiError& error)
+    {
+        s_.execute("UPDATE message_cleanup SET retry_at=? WHERE user_id=? AND message_id=?",
+                   {s_.time() + std::max(30, error.retry_after), uid, mid});
+        return false;
+    };
+    try
+    {
+        api_.call("deleteMessage", {{"chat_id", uid}, {"message_id", mid}});
+        return finish();
+    }
+    catch (const ApiError& e)
+    {
+        // Telegram не удаляет некоторые сообщения, в частности старше 48 часов.
+        // Ошибка очистки не отменяет уже совершённое прикладное действие.
+        if (e.api == 400 && !e.transport)
+        {
+            if (keyboard)
+            {
+                try
+                {
+                    api_.call("editMessageReplyMarkup", {{"chat_id", uid}, {"message_id", mid},
+                              {"reply_markup", O{{"inline_keyboard", A{}}}}});
+                }
+                catch (const ApiError& edit)
+                {
+                    std::cerr << "Не удалось отключить старый экран: " << edit.what() << '\n';
+                    if (edit.transport || (edit.api != 400 && edit.api != 403))
+                    {
+                        return defer(edit);
+                    }
+                }
+            }
+            // Окончательный отказ удаления не повторяем бесконечно.
+            std::cerr << "Telegram не разрешил удалить сообщение: " << e.what() << '\n';
+            return finish();
+        }
+        std::cerr << "Не удалось удалить сообщение: " << e.what() << '\n';
+        return e.api == 403 && !e.transport ? finish() : defer(e);
+    }
+}
+
+void Bot::cleanup_messages()
+{
+    for (const auto& message : s_.all("SELECT * FROM message_cleanup WHERE retry_at<=? "
+                                      "ORDER BY retry_at,user_id,message_id LIMIT 5", {s_.time()}))
+    {
+        erase_message(n(message, "user_id"), n(message, "message_id"), b(message, "inline_keyboard"));
+    }
+}
+
+void Bot::feedback(Id uid, std::string msg)
+{
+    if (!b(s_.user(uid), "started"))
+    {
+        return;
+    }
+    const auto previous = n(s_.user(uid), "feedback_message");
+    try
+    {
+        auto mid = n(api_.call("sendMessage", message_args(uid, std::move(msg), back())), "message_id");
+        if (mid > 0)
+        {
+            s_.execute("UPDATE users SET feedback_message=? WHERE id=?", {mid, uid});
+            erase_message(uid, previous, true);
+        }
+    }
+    catch (const ApiError& e)
+    {
+        std::cerr << "Диагностика не доставлена: " << e.what() << '\n';
+    }
+}
+
+void Bot::cleanup_invites()
+{
+    // Пока ссылка действительна, её оригинал остаётся доступен в отдельном сообщении.
+    // После согласия кандидата секрет уже уничтожен; после отзыва/истечения он недействителен.
+    for (const auto& rec : s_.all("SELECT id,sponsor,invite_message FROM recommendations WHERE "
+                                 "invite_message>0 AND token_hash IS NULL ORDER BY id LIMIT 5"))
+    {
+        erase_message(n(rec, "sponsor"), n(rec, "invite_message"), true);
+        // При сетевом отказе дальнейшей очисткой владеет очередь, а не запись рекомендации.
+        s_.execute("UPDATE recommendations SET invite_message=0 WHERE id=?", {n(rec, "id")});
+    }
+}
+
+void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
+{
+    const bool personal = uid > 0 && uid == screen_.user;
     auto& nav = navigation_[uid];
+    if (personal && rows.empty() && reply.empty())
+    {
+        rows = back();
+    }
     if (screen_.navigation_view && !nav.history.empty())
     {
-        // Одно нажатие возвращает в предыдущий раздел; не дублируем кнопку шагового мастера.
+        // Сохраняем собственную кнопку шагового мастера, если она уже предусмотрена.
         bool has_back = false;
         for (const auto& r : rows)
         {
@@ -246,12 +378,29 @@ void Bot::send(Id uid, std::string msg, A rows)
         }
     }
     auto args = message_args(uid, std::move(msg), std::move(rows));
+    if (personal && !args.contains("reply_markup") && reply.empty())
+    {
+        args["reply_markup"] = O{{"inline_keyboard", back()}};
+    }
+    if (!reply.empty())
+    {
+        args["reply_markup"] = std::move(reply);
+    }
+    auto user = personal ? s_.user(uid) : J{};
+    const Id old = n(user, "screen_message"), kind = n(user, "screen_kind");
+    const bool reply_keyboard = exists(get(get(args, "reply_markup"), "keyboard"));
     const auto fingerprint = digest(json::serialize(args));
-    Id delivered = 0;
-    if (uid == screen_.user && screen_.message > 0)
+    Id delivered = 0, removal = 0;
+    if (personal && kind == 2 && !reply_keyboard)
+    {
+        // ReplyKeyboardMarkup и inline_keyboard несовместимы. Сначала штатно скрываем
+        // клавиатуру выбора, затем удаляем служебное сообщение после доставки экрана.
+        removal = n(api_.call("sendMessage", {{"chat_id", uid}, {"text", "Выбор завершён."},
+                        {"reply_markup", O{{"remove_keyboard", true}}}}), "message_id");
+    }
+    if (personal && screen_.message > 0 && kind == 1 && !reply_keyboard && !invite)
     {
         auto message_id = std::exchange(screen_.message, 0);
-        // Не отправляем новый экран на ответ Telegram "message is not modified".
         if (nav.message == message_id && nav.fingerprint == fingerprint)
         {
             delivered = message_id;
@@ -271,7 +420,6 @@ void Bot::send(Id uid, std::string msg, A rows)
             }
             catch (const ApiError& e)
             {
-                // После неоднозначной сетевой ошибки не дублируем действие.
                 if (e.api != 400 || e.transport)
                 {
                     throw;
@@ -283,50 +431,49 @@ void Bot::send(Id uid, std::string msg, A rows)
     {
         delivered = n(api_.call("sendMessage", args), "message_id");
     }
-    if (uid == screen_.user)
+    if (!personal || delivered <= 0)
     {
-        // Навигация остаётся на одном экране, а после текстового ввода старые кнопки убираем.
-        const Id old = nav.message;
-        for (Id stale : std::set<Id>{old, screen_.previous_prompt})
-        {
-            if (stale <= 0 || stale == delivered)
-            {
-                continue;
-            }
-            try
-            {
-                api_.call("editMessageReplyMarkup",
-                          {{"chat_id", uid},
-                           {"message_id", stale},
-                           {"reply_markup", O{{"inline_keyboard", A{}}}}});
-            }
-            catch (const ApiError& e)
-            {
-                std::cerr << "Не удалось убрать кнопки старого экрана: " << e.what() << '\n';
-            }
-        }
-        if (protected_invite)
-        {
-            // Секрет в ссылке нельзя затереть навигацией.
-            nav = {};
-        }
-        else if (delivered > 0)
-        {
-            nav.message = delivered;
-            nav.fingerprint = fingerprint;
-        }
-        if (text(s_.flow(uid), "step").empty())
-        {
-            prompts_.erase(uid);
-        }
-        else if (delivered > 0 && args.contains("reply_markup"))
-        {
-            prompts_[uid] = delivered;
-        }
+        return;
+    }
+    if (invite)
+    {
+        // ID сообщения, а не секрет ссылки. Сообщение не становится редактируемым экраном.
+        s_.execute("UPDATE recommendations SET invite_message=? WHERE id=? AND sponsor=?",
+                   {delivered, invite, uid});
+        s_.execute("UPDATE users SET screen_message=0,screen_kind=0 WHERE id=?", {uid});
+        nav = {};
+    }
+    else
+    {
+        s_.execute("UPDATE users SET screen_message=?,screen_kind=? WHERE id=?",
+                   {delivered, reply_keyboard ? 2 : 1, uid});
+        nav.message = delivered;
+        nav.fingerprint = fingerprint;
+    }
+    if (old != delivered)
+    {
+        erase_message(uid, old, kind == 1);
+    }
+    const auto old_feedback = n(user, "feedback_message");
+    if (old_feedback && old_feedback != delivered)
+    {
+        erase_message(uid, old_feedback, true);
+        s_.execute("UPDATE users SET feedback_message=0 WHERE id=?", {uid});
+    }
+    if (removal)
+    {
+        erase_message(uid, removal);
+    }
+    // Уведомление с открывающей раздел кнопкой больше не требуется после доставки карточки.
+    const auto source = screen_.callback_message;
+    if (source > 0 && source != delivered && source != old && source != old_feedback &&
+        !exists(s_.one("SELECT 1 FROM recommendations WHERE sponsor=? AND invite_message=?", {uid, source})))
+    {
+        erase_message(uid, source, true);
     }
 }
 
-bool Bot::notify(Id uid, std::string msg, A rows)
+bool Bot::notify(Id uid, ScreenText msg, A rows)
 {
     if (uid != cfg_.group && !b(s_.user(uid), "started"))
     {
@@ -357,6 +504,87 @@ J Bot::live(Id uid)
     s_.observe(get(m, "user"));
     s_.membership(uid, present(m), text(m, "status"));
     return m;
+}
+
+void Bot::require_sponsor(Id uid)
+{
+    if (!exists(s_.active_owner(uid)))
+    {
+        throw RuleError("Рекомендовать может только подтверждённый собственник.");
+    }
+    if (!present(live(uid)) || !s_.can_recommend(uid))
+    {
+        throw RuleError("Для выдачи или изменения рекомендаций необходимо состоять в группе.");
+    }
+}
+
+J Bot::manual_user(Id uid)
+{
+    J account;
+    try
+    {
+        auto member = live(uid);
+        account = get(member, "user");
+        if (!present(member) && !b(s_.user(uid), "started"))
+        {
+            throw RuleError("Пользователь должен состоять в группе или сначала открыть бота.");
+        }
+    }
+    catch (const ApiError& e)
+    {
+        if (e.api != 400 || e.transport || !b(s_.user(uid), "started"))
+        {
+            throw;
+        }
+        // Вне группы известный личный чат также можно проверить по числовому ID.
+        account = api_.call("getChat", {{"chat_id", uid}});
+        if (n(account, "id") != uid || text(account, "type") != "private")
+        {
+            throw RuleError("Не удалось подтвердить аккаунт пользователя.");
+        }
+    }
+    if (n(account, "id") != uid || b(account, "is_bot") || b(s_.user(uid), "is_bot") ||
+        b(s_.user(uid), "blocked"))
+    {
+        throw RuleError("Выбранный аккаунт нельзя верифицировать.");
+    }
+    s_.observe(account);
+    return account;
+}
+
+Id Bot::manual_target(std::string_view value)
+{
+    if (!value.starts_with('@'))
+    {
+        const auto uid = uid_value(value);
+        manual_user(uid);
+        return uid;
+    }
+    auto name = std::string(value.substr(1));
+    if (!std::regex_match(name, std::regex("[A-Za-z0-9_]{1,32}")))
+    {
+        throw RuleError("Введите @имя пользователя или числовой Telegram ID.");
+    }
+    Id match = 0;
+    for (const auto& u : s_.all("SELECT id FROM users WHERE username=? COLLATE NOCASE AND consent_at IS NOT NULL",
+                                {name}))
+    {
+        const auto uid = n(u, "id");
+        auto account = manual_user(uid);
+        if (lower(text(account, "username")) == lower(name))
+        {
+            if (match)
+            {
+                throw RuleError("Имя неоднозначно. Выберите пользователя средствами Telegram.");
+            }
+            match = uid;
+        }
+    }
+    if (!match)
+    {
+        throw RuleError("Имя не подтверждено. Выберите пользователя средствами Telegram или попросите его открыть бота.");
+    }
+    return match;
 }
 
 void Bot::validate_group()
@@ -425,8 +653,36 @@ std::string Bot::place(const J& r)
 
 std::string Bot::label(Id uid)
 {
-    auto name = text(s_.user(uid), "name");
-    return (name.empty() ? "Участник" : name) + " (ID " + idstr(uid) + ")";
+    if (!uid)
+    {
+        return "ожидается";
+    }
+    const auto u = s_.user(uid);
+    auto name = text(u, "name"), username = text(u, "username");
+    for (auto& c : name)
+    {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    }
+    if (!username.empty())
+    {
+        name += name.empty() ? "@" + username : " (@" + username + ")";
+    }
+    return name.empty() ? "Участник " + idstr(uid) : name;
+}
+
+void Bot::append_user(ScreenText& msg, Id uid, bool detail)
+{
+    auto name = label(uid);
+    if (uid > 0)
+    {
+        msg.entities.push_back(O{{"type", "text_link"}, {"offset", utf16_size(msg.body)},
+                                 {"length", utf16_size(name)}, {"url", "tg://user?id=" + idstr(uid)}});
+    }
+    msg.body += name;
+    if (detail && uid > 0)
+    {
+        msg.body += " (ID " + idstr(uid) + ")";
+    }
 }
 
 void Bot::policy(Id uid)
@@ -451,7 +707,7 @@ void Bot::policy(Id uid)
     }
     msg += std::string("Ознакомьтесь с условиями обработки данных, прежде чем продолжить.\n\n"
         "Доступ в группу предоставляется подтверждённым собственникам и рекомендованным ими "
-        "лицам. Бот хранит Telegram ID, имя, дом и квартиру собственника, статус проверки, "
+        "лицам. Бот хранит Telegram ID, имя профиля, @username при наличии, дом и квартиру собственника, статус проверки, "
         "сроки, категории и связи рекомендаций, журнал действий. Не отправляйте выписки в бот: "
         "документы проверяет лично владелец группы. Данные доступны владельцу и уполномоченным "
         "администраторам. Для исправления или удаления данных обращайтесь к владельцу.");
@@ -485,7 +741,24 @@ void Bot::menu(Id uid)
     {
         msg = "Вы — подтверждённый собственник.\n" + place(o) + "\nДействует до " +
               date_text(n(o, "expires")) + ".\nРекомендации: " + idstr(s_.occupied(uid)) + " из 4.";
-        rows = {row(button("Рекомендовать человека", "newrec")), row(button("Мои рекомендации", "myrecs"))};
+        bool member = false;
+        try
+        {
+            member = present(live(uid)) && s_.can_recommend(uid);
+        }
+        catch (const ApiError& e)
+        {
+            std::cerr << "Членство собственника не подтверждено: " << e.what() << '\n';
+        }
+        if (member)
+        {
+            rows.push_back(row(button("Рекомендовать человека", "newrec")));
+        }
+        else
+        {
+            msg += "\nНовые рекомендации доступны только участникам группы.";
+        }
+        rows.push_back(row(button("Мои рекомендации", "myrecs")));
         if (n(o, "expires") <= s_.time() + 30 * DAY)
         {
             rows.push_back(row(button("Продлить верификацию", "ownrenewask")));
@@ -546,10 +819,7 @@ void Bot::application(Id uid)
 
 void Bot::category_menu(Id uid, Id rid)
 {
-    if (!exists(s_.active_owner(uid)))
-    {
-        throw RuleError("Рекомендовать может только собственник.");
-    }
+    require_sponsor(uid);
     if (!rid && s_.occupied(uid) >= 4)
     {
         throw RuleError("Все четыре места заняты.");
@@ -580,6 +850,7 @@ void Bot::category_menu(Id uid, Id rid)
 
 void Bot::pledge(Id uid, Id rid, std::string category, std::string reason)
 {
+    require_sponsor(uid);
     reason = check_category(category, std::move(reason));
     auto nonce = random_hex(8);
     s_.flow(
@@ -598,6 +869,12 @@ void Bot::pledge(Id uid, Id rid, std::string category, std::string reason)
 
 void Bot::claim(Id uid, std::string_view hash)
 {
+    auto invitation = s_.one("SELECT sponsor FROM recommendations WHERE token_hash=?", {hash});
+    if (!exists(invitation))
+    {
+        throw RuleError("Приглашение недействительно или истекло.");
+    }
+    require_sponsor(n(invitation, "sponsor"));
     auto rid = s_.claim_digest(uid, hash);
     s_.flow(uid, O{});
     show_rec(uid, rid);
@@ -613,9 +890,32 @@ void Bot::show_rec(Id uid, Id rid)
     {
         throw RuleError("Рекомендация недоступна.");
     }
-    auto msg = "Рекомендация №" + idstr(rid) + "\nСобственник: " + label(sponsor) + "\n" +
-               place(s_.owner(sponsor)) + "\nПриглашённый: " + (candidate ? label(candidate) : "ожидается") +
-               "\nКатегория: " + cat_name(text(r, "category")) + "\n";
+    bool sponsor_member = false;
+    if (uid == sponsor && exists(s_.active_owner(uid)))
+    {
+        try
+        {
+            sponsor_member = present(live(uid)) && s_.can_recommend(uid);
+        }
+        catch (const ApiError& e)
+        {
+            std::cerr << e.what() << '\n';
+        }
+        r = s_.rec(rid);
+        status = text(r, "status");
+    }
+    ScreenText display("Рекомендация №" + idstr(rid) + "\nСобственник: ");
+    // Префикс предупреждения вставляем до сущностей, чтобы сохранить смещения UTF-16.
+    if (status == "claimed" && uid == candidate && !b(r, "accepted"))
+    {
+        display.body = "Вы получили индивидуальную рекомендацию. Проверьте данные и подтвердите категорию. "
+                       "Доступ появится только после решения собственника.\n\n" + display.body;
+    }
+    append_user(display, sponsor);
+    display.body += "\n" + place(s_.owner(sponsor)) + "\nПриглашённый: ";
+    append_user(display, candidate);
+    display.body += "\nКатегория: " + cat_name(text(r, "category")) + "\n";
+    auto& msg = display.body;
     auto reason = text(r, "reason");
     if (!reason.empty())
     {
@@ -635,11 +935,9 @@ void Bot::show_rec(Id uid, Id rid)
                    : "Ожидается подтверждение категории кандидатом.";
         if (uid == candidate && !b(r, "accepted"))
         {
-            msg = "Вы получили индивидуальную рекомендацию. Проверьте данные и подтвердите категорию. "
-                  "Доступ появится только после решения собственника.\n\n" + msg;
             rows.push_back(row(button("Подтверждаю категорию", "accept:" + idstr(rid))));
         }
-        if (uid == sponsor && b(r, "accepted"))
+        if (uid == sponsor && sponsor_member && b(r, "accepted"))
         {
             rows.push_back(row(button("Подтвердить кандидата", "confirm:" + idstr(rid))));
         }
@@ -647,7 +945,7 @@ void Bot::show_rec(Id uid, Id rid)
     if (status == "active")
     {
         msg += "Действует до " + date_text(n(r, "expires"));
-        if (uid == sponsor)
+        if (uid == sponsor && sponsor_member)
         {
             if (n(r, "expires") <= s_.time() + 30 * DAY)
             {
@@ -684,7 +982,7 @@ void Bot::show_rec(Id uid, Id rid)
         msg += "\nНе действует.";
     }
     rows.push_back(row(button("Главное меню", "menu")));
-    send(uid, msg, rows);
+    send(uid, std::move(display), rows);
 }
 
 void Bot::list_recs(Id uid, bool incoming)
@@ -701,8 +999,9 @@ void Bot::list_recs(Id uid, bool incoming)
     {
         auto id = n(r, "id");
         rows.push_back(
-            row(button("№" + idstr(id) + " — " + cat_name(text(r, "category")) + " — " +
-                       rec_status(text(r, "status"), b(r, "accepted")), "rec:" + idstr(id))));
+            row(button("№" + idstr(id) + " — " + (n(r, "candidate") ?
+                       label(incoming ? n(r, "sponsor") : n(r, "candidate")) + " — " : "") +
+                       cat_name(text(r, "category")) + " — " + rec_status(text(r, "status"), b(r, "accepted")), "rec:" + idstr(id))));
     }
     rows.push_back(row(button("Главное меню", "menu")));
     send(uid, incoming ? "Ваши рекомендации:" : "Занято " + idstr(s_.occupied(uid)) + " из 4.", rows);
@@ -841,9 +1140,11 @@ void Bot::app_detail(Id uid, Id target)
     {
         throw RuleError("Нет ожидающей заявки.");
     }
-    send(uid,
-         label(target) + "\n" + place(a) + "\n" + method_name(text(a, "method")) + "\nПодана " +
-         date_text(n(a, "submitted")),
+    ScreenText display("");
+    append_user(display, target, true);
+    display.body += "\n" + place(a) + "\n" + method_name(text(a, "method")) + "\nПодана " +
+        date_text(n(a, "submitted"));
+    send(uid, std::move(display),
          {row(button("Подтвердить после проверки", "review:" + idstr(target))),
           row(button("Отклонить", "rejectask:" + idstr(target))), row(button("Администрирование", "admin"))});
 }
@@ -866,9 +1167,23 @@ void Bot::manual_prompt(Id actor, O state, std::string_view step)
         state.erase("house");
         state.erase("apartment");
         state.erase("method");
-        msg = "Кого подтверждаем?\n\nДля другого собственника введите его Telegram ID. "
-            "Он может узнать его командой /id в личном чате с ботом.";
+        msg = "Кого подтверждаем?\n\nВведите @имя пользователя или Telegram ID, либо выберите аккаунт в Telegram.";
         rows.push_back(row(button("Подтвердить себя", "manual_self:" + nonce)));
+        rows.push_back(row(button("Выбрать пользователя", "manual_pick:" + nonce)));
+    }
+    else if (step == "manual_pick")
+    {
+        const Id request = std::stoll(random_hex(4), nullptr, 16) & 0x7fffffff;
+        state["request_id"] = request;
+        s_.flow(actor, state);
+        send(actor, "Выберите пользователя в Telegram или нажмите «Отмена выбора».", {}, 0,
+             O{{"keyboard", A{row(O{{"text", "Выбрать аккаунт"},
+                                   {"request_users", O{{"request_id", request}, {"user_is_bot", false},
+                                                       {"max_quantity", 1}, {"request_name", true},
+                                                       {"request_username", true}}}}),
+                              row(O{{"text", "Отмена выбора"}})}},
+               {"resize_keyboard", true}, {"one_time_keyboard", true}});
+        return;
     }
     else if (step == "manual_house")
     {
@@ -957,6 +1272,10 @@ void Bot::manual_callback(Id actor, const std::vector<std::string>& a)
             throw RuleError("Вы на первом шаге.");
         }
     }
+    else if (cmd == "manual_pick" && step == "manual_target")
+    {
+        manual_prompt(actor, state, "manual_pick");
+    }
     else if (cmd == "manual_self" && step == "manual_target")
     {
         state["target"] = actor;
@@ -995,6 +1314,7 @@ void Bot::verify_prompt(Id actor, Id target, std::string h, std::string a, std::
                         std::string date, Id revision, bool manual)
 {
     require(actor);
+    const auto account = manual_user(target);
     house(h);
     a = apartment(a);
     if (method != "personal" && method != "online")
@@ -1026,10 +1346,23 @@ void Bot::verify_prompt(Id actor, Id target, std::string h, std::string a, std::
         rows.push_back(row(button("Назад", "manual_back:" + nonce)));
     }
     rows.push_back(row(button("Отмена", manual ? "manual_cancel:" + nonce : "menu")));
-    send(actor,
-         "Подтвердите: личность, Telegram ID и право собственности проверены; согласие получено.\n" +
-         label(target) + "\n" + house(h) + ", кв. " + a + "\n" + method_name(method) +
-         (date.empty() ? "" : "\nДата выписки: " + date), rows);
+    ScreenText display("Подтвердите: личность, Telegram ID и право собственности проверены; согласие получено.\n");
+    auto name = trim(text(account, "first_name") + " " + text(account, "last_name"));
+    if (utf8_length(name) > 100 || name.empty()) name = label(target);
+    for (auto& c : name) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    auto username = text(account, "username");
+    if (!username.empty() && username.size() <= 32 &&
+        username.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos &&
+        name.find("@" + username) == std::string::npos)
+    {
+        name += " (@" + username + ")";
+    }
+    display.entities.push_back(O{{"type", "text_link"}, {"offset", utf16_size(display.body)},
+                                 {"length", utf16_size(name)}, {"url", "tg://user?id=" + idstr(target)}});
+    display.body += name + " (ID " + idstr(target) + ")";
+    display.body += "\n" + house(h) + ", кв. " + a + "\n" + method_name(method) +
+        (date.empty() ? "" : "\nДата выписки: " + date);
+    send(actor, std::move(display), rows);
 }
 
 void Bot::pause()
@@ -1079,11 +1412,11 @@ std::string Bot::preview_hash()
                           {"present", s_.all("SELECT id FROM users WHERE present=1 ORDER BY id")}}));
 }
 
-void Bot::list_candidates(Id uid, Id page)
+void Bot::list_candidates(Id uid, Id page, std::string prefix)
 {
     require(uid, true);
     auto list = candidates();
-    std::string msg =
+    std::string msg = std::move(prefix) +
         "Кандидаты на исключение: " + idstr(list.size()) + ". Страница " + idstr(page + 1) + ".\n";
     auto start = std::size_t(page) * 25;
     for (std::size_t i = start; i < list.size() && i < start + 25; ++i)
@@ -1099,8 +1432,8 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
     if (cmd == "/help" || cmd == "/admin")
     {
         require(uid);
-        send(uid, "/apps — заявки\n/verify ID ДОМ КВАРТИРА personal\n/verify ID ДОМ КВАРТИРА online "
-             "ГГГГ-ММ-ДД\n/reject ID — отказ\n/revokeowner ID — отзыв\n/find ID — реестр\n/owners "
+        send(uid, "/apps — заявки\n/verify ID/@имя ДОМ КВАРТИРА personal\n/verify ID/@имя ДОМ КВАРТИРА online "
+             "ГГГГ-ММ-ДД\n/reject ID — отказ\n/revokeowner ID — отзыв\n/find ID/@имя — реестр\n/owners "
              "[страница] — собственники\n/recs [страница] — рекомендации\n/delegate ID, /undelegate ID "
              "— полномочия\n/link — приглашение с заявкой\n/begin ДНИ — первичная проверка\n/extend ДНИ "
              "— продлить общий срок\n/grace ID ДНИ — отсрочка\n/preview, /candidates СТР, /arm КОД, "
@@ -1118,7 +1451,7 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
         {
             throw RuleError("Неверный формат даты или способа проверки.");
         }
-        verify_prompt(uid, uid_value(args[1]), args[2], args[3], args[4], args.size() == 6 ? args[5] : "");
+        verify_prompt(uid, manual_target(args[1]), args[2], args[3], args[4], args.size() == 6 ? args[5] : "");
         return;
     }
     if (cmd == "/apps")
@@ -1129,9 +1462,10 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
              s_.all("SELECT * FROM applications WHERE status='pending' ORDER BY submitted LIMIT 40"))
         {
             rows.push_back(row(
-                button("ID " + idstr(n(a, "user_id")) + " — " + place(a), "app:" + idstr(n(a, "user_id")))));
+                button(label(n(a, "user_id")) + " — " + place(a), "app:" + idstr(n(a, "user_id")))));
         }
         rows.push_back(row(button("Администрирование", "admin")));
+        rows.push_back(row(button("Главное меню", "menu")));
         send(uid, "Ожидающие заявки (первые 40):", rows);
         return;
     }
@@ -1151,15 +1485,18 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
             throw RuleError("Укажите страницу, начиная с 0.");
         }
         auto page = args.size() == 2 ? integer(args[1], 0, 100000) : 0;
-        std::string msg = cmd == "/owners" ? "Собственники:\n" : "Рекомендации:\n";
+        ScreenText msg(cmd == "/owners" ? "Собственники:\n" : "Рекомендации:\n");
         if (cmd == "/owners")
         {
             for (auto& o : s_.all("SELECT * FROM owners ORDER BY user_id LIMIT 20 OFFSET ?", {page * 20}))
             {
-                msg += idstr(n(o, "user_id")) + " — " + place(o) + " — " +
+                append_user(msg, n(o, "user_id"));
+                msg.body += " — " + place(o) + " — " +
                     (exists(s_.active_owner(n(o, "user_id")))
                          ? "до " + date_text(n(o, "expires"))
                          : "не действует") +
+                    " — " + (n(s_.user(n(o, "user_id")), "present") == 1 ? "в группе" :
+                               n(s_.user(n(o, "user_id")), "present") == 0 ? "вне группы" : "членство неизвестно") +
                     "\n";
             }
         }
@@ -1168,9 +1505,12 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
             for (auto& r :
                  s_.all("SELECT * FROM recommendations ORDER BY id DESC LIMIT 20 OFFSET ?", {page * 20}))
             {
-                msg += "№" + idstr(n(r, "id")) + " " + idstr(n(r, "sponsor")) + " → " +
-                    idstr(n(r, "candidate")) + " " + cat_name(text(r, "category")) + " " +
-                    text(r, "status") + "\n";
+                msg.body += "№" + idstr(n(r, "id")) + " ";
+                append_user(msg, n(r, "sponsor"));
+                msg.body += " → ";
+                append_user(msg, n(r, "candidate"));
+                msg.body += " " + cat_name(text(r, "category")) + " " +
+                    rec_status(text(r, "status"), b(r, "accepted")) + "\n";
             }
         }
         send(uid, msg);
@@ -1180,10 +1520,13 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
     {
         require(uid);
         require_size(args, 2);
-        auto target = uid_value(args[1]);
+        auto target = args[1].starts_with('@') ? manual_target(args[1]) : uid_value(args[1]);
         auto u = s_.user(target), o = s_.owner(target);
-        std::string msg = label(target) + "\nДопуск: " + (s_.eligible(target) ? "да" : "нет") +
-                          "; членство: " + text(u, "status");
+        ScreenText display("");
+        append_user(display, target, true);
+        auto& msg = display.body;
+        msg += "\nДопуск: " + std::string(s_.eligible(target) ? "да" : "нет") +
+               "; членство: " + text(u, "status");
         if (exists(o))
         {
             msg += "\n" + place(o) + "; до " + date_text(n(o, "expires"));
@@ -1192,10 +1535,13 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
                                     "status IN ('active','claimed','open') LIMIT 40",
                                     {target, target}))
         {
-            msg += "\n№" + idstr(n(r, "id")) + " " + idstr(n(r, "sponsor")) + " → " +
-                idstr(n(r, "candidate")) + " " + cat_name(text(r, "category")) + " " + text(r, "status");
+            msg += "\n№" + idstr(n(r, "id")) + " ";
+            append_user(display, n(r, "sponsor"));
+            msg += " → ";
+            append_user(display, n(r, "candidate"));
+            msg += " " + cat_name(text(r, "category")) + " " + rec_status(text(r, "status"), b(r, "accepted"));
         }
-        send(uid, msg);
+        send(uid, std::move(display));
         return;
     }
     if (cmd == "/status")
@@ -1340,10 +1686,9 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
         s_.set("arm_hash", digest(code));
         s_.set("arm_preview", preview_hash());
         s_.set("arm_until", s_.time() + 600);
-        list_candidates(uid, 0);
-        send(uid, "Просмотрите все страницы /candidates. Код действует 10 минут: /arm " + code +
+        list_candidates(uid, 0, "Сохраните код перед переходом к другим страницам /candidates. Код действует 10 минут: /arm " + code +
                   "\nПеред включением проверьте резервную копию и удаление истории сообщений на тестовой "
-                  "группе.");
+                  "группе.\n\n");
         return;
     }
     if (cmd == "/arm")
@@ -1429,6 +1774,10 @@ void Bot::callback(Id uid, std::string_view data)
     if (cmd == "consent")
     {
         s_.consent(uid);
+        if (exists(screen_.account))
+        {
+            s_.observe(screen_.account, true);
+        }
         if (step == "claim")
         {
             claim(uid, text(f, "hash"));
@@ -1519,7 +1868,7 @@ void Bot::callback(Id uid, std::string_view data)
             auto id = n(admin, "user_id");
             if (role(id) == "admin")
             {
-                notify(id, "Новая заявка ID " + idstr(uid),
+                notify(id, "Новая заявка: " + label(uid),
                        {row(button("Рассмотреть", "app:" + idstr(uid)))});
             }
         }
@@ -1560,6 +1909,7 @@ void Bot::callback(Id uid, std::string_view data)
     }
     if (cmd == "category")
     {
+        require_sponsor(uid);
         // Незавершённый диалог прежней версии не содержал nonce; принимаем старую кнопку только для него.
         auto old = text(f, "nonce").empty();
         require_size(a, old ? 3 : 4);
@@ -1587,6 +1937,7 @@ void Bot::callback(Id uid, std::string_view data)
     }
     if (cmd == "pledge")
     {
+        require_sponsor(uid);
         require_size(a, 2);
         if (step != "pledge" || text(f, "nonce") != a[1])
         {
@@ -1615,7 +1966,7 @@ void Bot::callback(Id uid, std::string_view data)
                                                       "&text=" + url_encode(
                                                           "Индивидуальное приглашение в закрытую группу жителей ЖК."))),
                   row(button("Отозвать приглашение", "revokeask:" + idstr(new_id))),
-                  row(button("Мои рекомендации", "myrecs")), row(button("Главное меню", "menu"))});
+                  row(button("Мои рекомендации", "myrecs")), row(button("Главное меню", "menu"))}, new_id);
         }
         return;
     }
@@ -1623,7 +1974,14 @@ void Bot::callback(Id uid, std::string_view data)
     if (cmd == "accept")
     {
         require_size(a, 2);
-        auto rid = uid_value(a[1]), sponsor = s_.accept(uid, rid);
+        auto rid = uid_value(a[1]);
+        const auto rec = s_.rec(rid);
+        if (n(rec, "candidate") != uid)
+        {
+            throw RuleError("Приглашение недоступно.");
+        }
+        require_sponsor(n(rec, "sponsor"));
+        auto sponsor = s_.accept(uid, rid);
         notify(sponsor, "Кандидат " + label(uid) + " подтвердил категорию.",
                {row(button("Просмотреть кандидата", "rec:" + idstr(rid)))});
         show_rec(uid, rid);
@@ -1632,6 +1990,7 @@ void Bot::callback(Id uid, std::string_view data)
     if (cmd == "confirm")
     {
         require_size(a, 2);
+        require_sponsor(uid);
         auto rid = uid_value(a[1]), candidate = s_.confirm(uid, rid);
         auto url = s_.setting("join_link");
         auto state = s_.user(candidate);
@@ -1657,13 +2016,21 @@ void Bot::callback(Id uid, std::string_view data)
     if (cmd == "decide")
     {
         require_size(a, 4);
-        s_.decide_change(uid, uid_value(a[1]), integer(a[2], 1, INT64_MAX), integer(a[3], 0, 1) == 1);
+        const auto rid = uid_value(a[1]);
+        const auto rec = s_.rec(rid);
+        if (n(rec, "candidate") != uid)
+        {
+            throw RuleError("Предложение недоступно.");
+        }
+        require_sponsor(n(rec, "sponsor"));
+        s_.decide_change(uid, rid, integer(a[2], 1, INT64_MAX), integer(a[3], 0, 1) == 1);
         show_rec(uid, uid_value(a[1]));
         return;
     }
     if (cmd == "renew")
     {
         require_size(a, 2);
+        require_sponsor(uid);
         s_.renew_rec(uid, uid_value(a[1]));
         show_rec(uid, uid_value(a[1]));
         return;
@@ -1762,7 +2129,7 @@ void Bot::callback(Id uid, std::string_view data)
     if (cmd == "sale")
     {
         s_.revoke_owner(uid, uid);
-        notify(cfg_.owner, "Собственник ID " + idstr(uid) + " сообщил об утрате собственности.");
+        notify(cfg_.owner, "Собственник " + label(uid) + " сообщил об утрате собственности.");
         menu(uid);
         return;
     }
@@ -1826,22 +2193,9 @@ void Bot::callback(Id uid, std::string_view data)
                 throw RuleError("Заявка изменилась. Рассмотрите её повторно.");
             }
         }
-        try
-        {
-            live(target);
-        }
-        catch (const ApiError& e)
-        {
-            if (e.api != 400 || !b(s_.user(target), "started"))
-            {
-                throw;
-            }
-        }
-        if (!exists(s_.user(target)))
-        {
-            throw RuleError("Участник должен открыть бота и сообщить ID либо состоять в группе.");
-        }
+        auto account = manual_user(target);
         s_.verify(uid, target, text(f, "house"), text(f, "apartment"), text(f, "method"), text(f, "date"));
+        s_.observe(account);
         s_.flow(uid, O{});
         if (target != uid)
         {
@@ -1863,7 +2217,7 @@ void Bot::callback(Id uid, std::string_view data)
         {
             throw RuleError("Нет ожидающей заявки.");
         }
-        send(uid, "Отклонить заявку ID " + idstr(target) + "?",
+        send(uid, "Отклонить заявку " + label(target) + "?",
              {row(button("Отклонить", "reject:" + idstr(target) + ":" + idstr(n(app, "revision")))),
               row(button("Отмена", "admin"))});
         return;
@@ -1937,6 +2291,27 @@ void Bot::message(const J& m)
         return;
     }
     s_.observe(user, true);
+    // Сервисное сообщение выбора должно соответствовать текущему запросу, а не старому экрану.
+    if (exists(get(m, "users_shared")))
+    {
+        require(uid);
+        auto state = s_.flow(uid);
+        auto shared = get(m, "users_shared");
+        auto users = arr(get(shared, "users"));
+        if (text(state, "step") != "manual_pick" ||
+            !get(shared, "request_id").is_int64() || n(shared, "request_id") != n(state, "request_id") ||
+            users.size() != 1)
+        {
+            throw RuleError("Выбор устарел. Начните ручную верификацию заново.");
+        }
+        auto target = uid_value(idstr(n(users.front(), "user_id")));
+        manual_user(target);
+        auto next = state.as_object();
+        next["target"] = target;
+        next.erase("request_id");
+        manual_prompt(uid, next, "manual_house");
+        return;
+    }
     if (!args.empty() && args[0].starts_with('/'))
     {
         auto at = args[0].find('@');
@@ -1992,7 +2367,20 @@ void Bot::message(const J& m)
             policy(uid);
             return;
         }
-        command(uid, args);
+        if (args.size() == 1 && (args[0] == "/status" || args[0] == "/owners" || args[0] == "/recs" || args[0] == "/apps"))
+        {
+            require(uid);
+            s_.flow(uid, O{});
+            auto& nav = navigation_[uid];
+            nav.history.clear();
+            nav.route = args[0] == "/recs" ? "registryrecs" : args[0].substr(1);
+            nav.revision = random_hex(6);
+            render_view(uid, nav.route);
+        }
+        else
+        {
+            command(uid, args);
+        }
         return;
     }
     if (msg.empty())
@@ -2049,8 +2437,16 @@ void Bot::message(const J& m)
         }
         else if (step == "manual_target")
         {
-            state["target"] = uid_value(msg);
+            state["target"] = manual_target(msg);
             manual_prompt(uid, state, "manual_house");
+        }
+        else if (step == "manual_pick")
+        {
+            if (msg != "Отмена выбора")
+            {
+                throw RuleError("Выберите аккаунт штатной кнопкой Telegram или отмените выбор.");
+            }
+            manual_prompt(uid, O{}, "manual_target");
         }
         else if (step == "manual_apartment")
         {
@@ -2301,24 +2697,21 @@ void Bot::dispatch(const J& up)
         if (exists(get(up, "message")))
         {
             auto m = get(up, "message");
-            if (text(get(m, "chat"), "type") == "private")
+            auto user = get(m, "from");
+            if (text(get(m, "chat"), "type") == "private" && n(user, "id") > 0 &&
+                n(get(m, "chat"), "id") == n(user, "id") && !b(user, "is_bot") &&
+                !exists(get(m, "sender_chat")))
             {
-                auto user = get(m, "from");
                 uid = n(user, "id");
                 screen_.user = uid;
+                screen_.account = user;
                 screen_.first_name = text(user, "first_name");
-                auto input = trim(text(m, "text"));
-                // Команды /start, /id и другие не переписывают старый экран.
-                // После текстового ввода новый экран отправляется ниже сообщения пользователя; старые кнопки снимаем отдельно.
-                if (!input.empty() && !input.starts_with('/') && !text(s_.flow(uid), "step").empty())
-                {
-                    if (auto it = prompts_.find(uid); it != prompts_.end())
-                    {
-                        screen_.previous_prompt = it->second;
-                    }
-                }
             }
             message(m);
+            if (uid > 0)
+            {
+                erase_message(uid, n(m, "message_id"));
+            }
         }
         else if (exists(get(up, "callback_query")))
         {
@@ -2339,18 +2732,40 @@ void Bot::dispatch(const J& up)
             uid = s_.observe(user, true);
             screen_.user = uid;
             screen_.first_name = text(user, "first_name");
+            screen_.account = user;
             // Ссылку приглашения нельзя восстановить из хеша в базе. Оставляем это сообщение
             // доступным и после перехода в другое меню, в том числе после перезапуска.
             auto body = text(m, "text");
             const auto mid = n(m, "message_id");
-            if (!body.empty() && n(get(m, "from"), "id") == n(me_, "id") &&
-                body.find(start_url_ + "?start=r_") == std::string::npos &&
-                navigation_[uid].message == mid)
+            const auto state = s_.user(uid);
+            const bool own_message = n(get(m, "from"), "id") == n(me_, "id");
+            const bool protected_invite = body.find(start_url_ + "?start=r_") != std::string::npos;
+            const auto data = text(q, "data");
+            if (own_message && mid > 0 && !protected_invite)
             {
-                screen_.message = mid;
+                screen_.callback_message = mid;
+                if (n(state, "screen_message") == mid && n(state, "screen_kind") == 1 && !body.empty())
+                {
+                    screen_.message = mid;
+                }
             }
-
-            callback(uid, text(q, "data"));
+            // Старое сообщение может открыть актуальный раздел, но не подтверждать действие.
+            // На действующем экране мастер дополнительно проверяет nonce/редакцию.
+            if (mid > 0 && mid != n(state, "screen_message"))
+            {
+                auto command = split(data, ':');
+                const auto cmd = command.empty() ? std::string{} : command[0];
+                const bool navigation = cmd == "menu" || cmd == "admin" || cmd == "mydata" ||
+                    cmd == "myrecs" || cmd == "incoming" || cmd == "apps" || cmd == "app" ||
+                    cmd == "rec" || cmd == "owners" || cmd == "registryrecs" || cmd == "status" ||
+                    cmd == "join" || cmd == "ownrenewask" || cmd == "revokeask" || cmd == "apply" ||
+                    cmd == "manual";
+                if (!navigation)
+                {
+                    throw RuleError("Эта кнопка устарела. Откройте актуальный раздел.");
+                }
+            }
+            callback(uid, data);
         }
         else if (exists(get(up, "chat_join_request")))
         {
@@ -2369,18 +2784,18 @@ void Bot::dispatch(const J& up)
     {
         if (uid > 0)
         {
+            erase_message(uid, n(get(up, "message"), "message_id"));
             auto f = s_.flow(uid);
             const auto step = text(f, "step");
             // Ошибка ввода не должна уничтожать черновик или экран, с которого его можно продолжить.
             if (step.starts_with("manual_") || (step == "verify_confirm" && b(f, "manual")) ||
                 step == "category" || step == "reason" || step == "pledge")
             {
-                notify(
-                    uid, std::string(e.what()) + "\nИсправьте ввод или используйте кнопки последнего шага.");
+                feedback(uid, std::string(e.what()) + "\nИсправьте ввод или используйте кнопки последнего шага.");
             }
             else
             {
-                notify(uid, e.what(), back());
+                feedback(uid, e.what());
             }
         }
         else
@@ -2394,9 +2809,14 @@ void Bot::dispatch(const J& up)
         std::cerr << e.what() << '\n';
         if (uid > 0)
         {
-            notify(uid, "Ошибка связи с Telegram. Повторите действие.", back());
+            if (e.api != 429 && e.http != 429)
+            {
+                feedback(uid, "Ошибка связи с Telegram. Повторите действие.");
+            }
         }
     }
+    // После обработки событий срока/отзыва не оставляем уже бесполезные ссылки.
+    cleanup_invites();
 }
 
 void Bot::remove(Id uid)
@@ -2555,7 +2975,7 @@ void Bot::reminders()
             return;
         }
         budget -= notice("overdue:" + idstr(n(a, "user_id")) + ":" + idstr(n(a, "submitted")), cfg_.owner,
-                         "Просрочено рассмотрение заявки ID " + idstr(n(a, "user_id")),
+                         "Просрочено рассмотрение заявки: " + label(n(a, "user_id")),
                          {row(button("Рассмотреть", "app:" + idstr(n(a, "user_id"))))});
     }
     if (end && t >= end)
@@ -2596,6 +3016,8 @@ void Bot::check_poll_gap()
 void Bot::tick()
 {
     s_.expire();
+    cleanup_invites();
+    cleanup_messages();
     check_poll_gap();
     try
     {
@@ -2720,8 +3142,10 @@ void Bot::import_snapshot(const J& p)
         s_.membership(uid, true, text(m, "status"));
         s_.execute("UPDATE users SET managed_ban=0 WHERE id=?", {uid});
     }
-    s_.execute("UPDATE users SET present=0,legacy=0,status='left' WHERE present=1 AND id NOT IN (SELECT id "
-        "FROM incoming_members)");
+    for (const auto& u : s_.all("SELECT id FROM users WHERE present=1 AND id NOT IN (SELECT id FROM incoming_members)"))
+    {
+        s_.membership(n(u, "id"), false, "left");
+    }
     s_.set("snapshot_at", s_.time());
     s_.audit(cfg_.owner, "snapshot_import", 0, idstr(count));
     tx.commit();
@@ -2831,7 +3255,7 @@ void discover(Api& api, const J& me, std::function<bool()> running)
         catch (const ApiError& e)
         {
             std::cerr << e.what() << '\n';
-            std::this_thread::sleep_for(std::chrono::seconds(std::clamp(e.retry_after, 3, 60)));
+            std::this_thread::sleep_for(std::chrono::seconds(api_retry_delay(e, 3)));
         }
     }
 }
