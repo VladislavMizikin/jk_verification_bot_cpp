@@ -7,7 +7,7 @@
  * текущего пользователя. Токен не включается в объект Config.
  *
  * @author Мизикин Владислав
- * @date 28.11.2026
+ * @date 29.11.2026
  */
 
 #include "config.hpp"
@@ -152,6 +152,12 @@ Config load_config(const std::filesystem::path& file)
         if (!value->is_bool())
             throw RuleError("native_ca должен иметь логический тип true или false.");
         c.native_ca = value->as_bool();
+    }
+    if (const auto* value = j.as_object().if_contains("neighbor_features_test_only"))
+    {
+        if (!value->is_bool())
+            throw RuleError("neighbor_features_test_only должен иметь логический тип true или false.");
+        c.neighbor_features_test_only = value->as_bool();
     }
     if (const auto* value = j.as_object().if_contains("socks5_proxy"))
     {

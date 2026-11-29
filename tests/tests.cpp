@@ -347,12 +347,13 @@ struct FakeApi : Api
 };
 
 /// @brief Создать конфигурацию из вымышленных идентификаторов и одного дома.
-Config test_config()
+Config test_config(bool profiles = false)
 {
     Config c;
     c.group = -100123;
     c.owner = 10;
     c.houses = {{"1", "Дом 1"}};
+    c.neighbor_features_test_only = profiles;
     return c;
 }
 
@@ -368,14 +369,10 @@ struct Scenario
         return t;
     }};
     FakeApi api;
-    Bot bot{test_config(),
-            api,
-            s,
-            O{{"id", 30},
-              {"username", "test_bot"},
-              {"is_bot", true}}};
+    Bot bot;
 
-    Scenario()
+    explicit Scenario(bool profiles = false)
+        : bot(test_config(profiles), api, s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}})
     {
         bot.validate_group();
         bot.import_ids("10\n20\n30\n40\n50\n");
@@ -458,6 +455,26 @@ struct Scenario
     {
         msg(10, "/verify " + std::to_string(id) + " 1 137 personal");
         cb(10, "verifyok:" + text(s.flow(10), "nonce"));
+    }
+
+    void open_profile(Id uid)
+    {
+        verify(uid);
+        msg(uid, "/start");
+        press(uid, "Мой профиль");
+        press(uid, "Согласен на тестовый профиль");
+    }
+
+    void edit_profile(Id uid, std::string_view button, std::string_view value)
+    {
+        press(uid, button);
+        msg(uid, value);
+    }
+
+    void publish_profile(Id uid, std::string_view button)
+    {
+        press(uid, button);
+        press(uid, "Разрешаю показывать");
     }
 
     std::string preview()
@@ -2128,6 +2145,260 @@ int main()
              CHECK(n(entities.front(), "length") == 30);
              CHECK(x.api.last_button(10, "Главное меню") == "menu");
          });
+    // По умолчанию добровольные данные не собираются и контактная книга недоступна.
+    test("neighbor_features_disabled_by_default",
+         []
+         {
+             Scenario x;
+             x.verify(40);
+             x.msg(40, "/start");
+             CHECK(!exists(x.api.find_button(40, "Мой профиль")));
+             CHECK(!exists(x.api.find_button(40, "Контактная книга соседей")));
+             x.msg(40, "/profile");
+             CHECK(!exists(x.s.profile(40)));
+             x.msg(40, "/directory");
+             CHECK(text(x.api.last_message(40), "text").find("доступна только") != std::string::npos);
+         });
+    // Профиль не влияет на верификацию; отдельное согласие обязательно, публикация выключена.
+    test("profile_consent_and_private_fields",
+         []
+         {
+             Scenario x(true);
+             x.verify(40);
+             x.msg(40, "/start");
+             x.press(40, "Мой профиль");
+             CHECK(!exists(x.s.profile(40)));
+             CHECK(x.s.eligible(40));
+             x.press(40, "Согласен на тестовый профиль");
+             CHECK(n(x.s.profile(40), "consent_version") == Store::PROFILE_CONSENT_VERSION);
+             CHECK(n(x.s.profile(40), "expires") == x.t + Store::PROFILE_TEST_DAYS*DAY);
+             x.edit_profile(40, "Указать ФИО", "Тестов Иван");
+             x.edit_profile(40, "Указать телефон", "+1 (202) 555-0100");
+             x.edit_profile(40, "Указать день рождения", "27.11");
+             CHECK(text(x.s.profile(40), "phone") == "+12025550100");
+             CHECK(text(x.s.profile(40), "birthday") == "11-27");
+             CHECK(text(x.s.profile(40), "birthday_mode") == "off");
+             CHECK(!exists(x.s.directory_card(40)));
+             CHECK(x.s.eligible(40));
+         });
+    // Изменение телефона требует нового разрешения; скрытые поля не попадают даже в результаты поиска.
+    test("directory_field_permissions_and_search",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.edit_profile(40, "Указать ФИО", "Тестов Ёж");
+             x.edit_profile(40, "Указать телефон", "+12025550100");
+             x.publish_profile(40, "Разрешить показ: ФИО");
+             CHECK(text(x.s.directory_card(40), "name") == "Тестов Ёж");
+             CHECK(text(x.s.directory_card(40), "phone").empty());
+             CHECK(x.s.directory_search("", "", "ТЕСТОВ ёж").size() == 1);
+             CHECK(x.s.directory_search("1", "137", "").empty());
+             x.publish_profile(40, "Разрешить показ: адрес из основания допуска");
+             CHECK(x.s.directory_search("1", "137", "").size() == 1);
+             x.publish_profile(40, "Разрешить показ: телефон");
+             CHECK(text(x.s.directory_card(40), "phone") == "+12025550100");
+             CHECK(!exists(get(x.s.directory_search("1", "137", "").front(), "phone")));
+             x.edit_profile(40, "Указать телефон", "+12025550101");
+             CHECK(text(x.s.directory_card(40), "phone").empty());
+             x.press(40, "Скрыть ФИО");
+             CHECK(x.s.directory_search("", "", "тестов").empty());
+             CHECK(text(x.s.directory_card(40), "name").empty());
+             x.press(40, "Скрыть адрес из основания допуска");
+             CHECK(!exists(x.s.directory_card(40)));
+         });
+    // Приём Contact не принимает чужой номер; ошибочный ввод не создаёт второе сообщение.
+    test("profile_contact_and_invalid_birthday",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.press(40, "Указать телефон");
+             auto contact = [&](Id target)
+             {
+                 auto mid = x.api.next_message++;
+                 O msg{{"message_id", mid}, {"chat", O{{"id", 40}, {"type", "private"}}},
+                       {"from", x.api.account(40)}, {"contact", O{{"user_id", target}, {"phone_number", "12025550100"}}}};
+                 x.api.messages[40][mid] = msg;
+                 x.bot.dispatch(O{{"message", msg}});
+             };
+             contact(50);
+             CHECK(text(x.s.profile(40), "phone").empty());
+             CHECK(text(x.s.flow(40), "step") == "profile_input");
+             CHECK(x.api.messages[40].size() == 1);
+             contact(40);
+             CHECK(text(x.s.profile(40), "phone") == "+12025550100");
+             x.press(40, "Указать день рождения");
+             x.msg(40, "31.02");
+             CHECK(text(x.s.profile(40), "birthday").empty());
+             x.msg(40, "27.11.1985");
+             CHECK(text(x.s.profile(40), "birthday").empty());
+             x.msg(40, "29.02");
+             CHECK(text(x.s.profile(40), "birthday") == "02-29");
+         });
+    // Выход владельца карточки не удаляет публикацию; получатель проверяется перед каждым открытием.
+    test("directory_membership_and_departed_publisher",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.edit_profile(40, "Указать ФИО", "Тестов Иван");
+             x.edit_profile(40, "Указать телефон", "+12025550100");
+             x.publish_profile(40, "Разрешить показ: ФИО");
+             x.publish_profile(40, "Разрешить показ: телефон");
+             x.event(40, "left");
+             CHECK(exists(x.s.directory_card(40)));
+             x.verify(50);
+             x.msg(50, "/directory");
+             x.press(50, "Поиск по имени");
+             x.msg(50, "тестов");
+             CHECK(text(x.api.last_message(50), "text").find("+12025550100") == std::string::npos);
+             auto card = x.api.last_button(50, "Тестов Иван");
+             x.api.members[50] = "left"; // Пропущенное событие не даёт право получить телефон.
+             x.cb(50, card);
+             CHECK(text(x.api.last_message(50), "text").find("+12025550100") == std::string::npos);
+             CHECK(text(x.api.last_message(50), "text").find("доступна только") != std::string::npos);
+             x.event(50, "member");
+             x.msg(50, "/directory");
+             x.press(50, "Поиск по имени");
+             x.msg(50, "тестов");
+             x.press(50, "Тестов Иван");
+             CHECK(text(x.api.last_message(50), "text").find("+12025550100") != std::string::npos);
+             const auto mid = n(x.api.last_message(50), "message_id");
+             x.event(50, "left");
+             CHECK(n(x.s.user(50), "screen_message") == 0);
+             x.bot.tick();
+             CHECK(!x.api.messages[50].contains(mid));
+             CHECK(exists(x.s.directory_card(40)));
+         });
+    // При ошибке сети или отзыве допуска не воспроизводится кеш ранее показанного телефона.
+    test("directory_error_does_not_redisclose_private_data",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.edit_profile(40, "Указать ФИО", "Тестов Иван");
+             x.edit_profile(40, "Указать телефон", "+12025550100");
+             x.publish_profile(40, "Разрешить показ: ФИО");
+             x.publish_profile(40, "Разрешить показ: телефон");
+             x.verify(50);
+             x.msg(50, "/directory");
+             x.press(50, "Поиск по имени");
+             x.msg(50, "Тестов");
+             x.press(50, "Тестов Иван");
+             CHECK(text(x.api.last_message(50), "text").find("+12025550100") != std::string::npos);
+             x.api.fail_once = "getChatMember";
+             x.press(50, "Назад");
+             CHECK(text(x.api.last_message(50), "text").find("+12025550100") == std::string::npos);
+             CHECK(text(x.api.last_message(50), "text").find("Ошибка связи") != std::string::npos);
+         });
+    // Удаление по требованию доступно вне группы и при блокировке; чужие активные карточки ставятся на очистку.
+    test("profile_deletion_outside_group_and_blocked",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.edit_profile(40, "Указать ФИО", "Тестов Иван");
+             x.publish_profile(40, "Разрешить показ: ФИО");
+             x.verify(50);
+             x.msg(50, "/directory");
+             x.press(50, "Поиск по имени");
+             x.msg(50, "Тестов");
+             x.press(50, "Тестов Иван");
+             const auto mid = n(x.api.last_message(50), "message_id");
+             x.event(40, "left");
+             x.s.block(10, 40, true);
+             x.msg(40, "/profile");
+             x.press(40, "Удалить дополнительные данные");
+             CHECK(exists(x.s.profile(40)));
+             x.press(40, "Удалить профиль");
+             CHECK(!exists(x.s.profile(40)));
+             CHECK(!exists(x.s.directory_card(40)));
+             CHECK(exists(x.s.owner(40)));
+             CHECK(b(x.s.user(40), "blocked"));
+             CHECK(n(x.s.user(50), "screen_message") == 0);
+             x.bot.tick();
+             CHECK(!x.api.messages[50].contains(mid));
+         });
+    // Срок тестового согласия не зависит от членства и ограничивает выдачу/хранение.
+    test("profile_expiration_and_independent_access",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.edit_profile(40, "Указать ФИО", "Тестов Иван");
+             x.publish_profile(40, "Разрешить показ: ФИО");
+             const auto expires = n(x.s.profile(40), "expires");
+             x.event(40, "left");
+             CHECK(exists(x.s.profile(40)));
+             x.t = expires;
+             CHECK(!exists(x.s.directory_card(40)));
+             x.api.fail = "getChat";
+             x.bot.tick(); // Удаление по сроку не зависит от сети.
+             CHECK(n(x.s.one("SELECT COUNT(*) AS cnt FROM neighbor_profiles"), "cnt") == 0);
+             CHECK(exists(x.s.owner(40)));
+         });
+    // Поздравление в группе только с явным разрешением, без возраста, телефона или ФИО; не дублируется после запуска.
+    test("birthday_opt_in_and_restart",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.edit_profile(40, "Указать ФИО", "Скрытое ФИО");
+             x.edit_profile(40, "Указать телефон", "+12025550100");
+             x.edit_profile(40, "Указать день рождения", "27.11");
+             const auto greetings = [&]
+             {
+                 return std::count_if(x.api.calls.begin(), x.api.calls.end(), [](const auto& call)
+                 {
+                     return call.first == "sendMessage" && n(call.second, "chat_id") == -100123 &&
+                            text(call.second, "text").find("Поздравляем с днём рождения") != std::string::npos;
+                 });
+             };
+             auto before = greetings();
+             x.bot.tick();
+             CHECK(greetings() == before);
+             x.press(40, "Настроить поздравления");
+             x.press(40, "Разрешаю поздравление в группе");
+             x.bot.tick();
+             CHECK(greetings() == before + 1);
+             auto body = text(x.api.last_message(-100123), "text");
+             CHECK(body.find("Поздравляем с днём рождения") != std::string::npos);
+             CHECK(body.find("Скрытое ФИО") == std::string::npos);
+             CHECK(body.find("+12025550100") == std::string::npos);
+             CHECK(body.find("137") == std::string::npos);
+             Bot restarted(test_config(true), x.api, x.s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}});
+             restarted.tick();
+             CHECK(greetings() == before + 1);
+             x.t -= 3600;
+             restarted.tick();
+             CHECK(greetings() == before + 1);
+         });
+    // Личное поздравление не зависит от членства; публичное исключённому не отправляется.
+    test("birthday_departure_and_private_mode",
+         []
+         {
+             Scenario x(true);
+             x.open_profile(40);
+             x.edit_profile(40, "Указать день рождения", "27.11");
+             x.press(40, "Настроить поздравления");
+             x.press(40, "Разрешаю поздравление в группе");
+             x.event(40, "left");
+             auto group = x.api.count("sendMessage", -100123);
+             x.bot.tick();
+             CHECK(x.api.count("sendMessage", -100123) == group);
+             x.open_profile(50);
+             x.edit_profile(50, "Указать день рождения", "27.11");
+             x.press(50, "Настроить поздравления");
+             x.press(50, "Разрешаю личное поздравление");
+             x.event(50, "left");
+             auto personal = x.api.count("sendMessage", 50);
+             x.bot.tick();
+             CHECK(x.api.count("sendMessage", 50) == personal + 1);
+             x.bot.tick();
+             CHECK(x.api.count("sendMessage", 50) == personal + 1);
+             CHECK(x.api.count("sendMessage", -100123) == group);
+         });
     // Только известные идемпотентные отказы трактуются как успех, а retry_after не теряется.
     test("telegram_idempotent_cleanup_and_retry_after",
          []
@@ -2228,7 +2499,8 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
              for (int i = 0; i < 2; ++i)
              {
                  Store s(file, test_time);
-                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 2);
+                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 3);
+                 CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM neighbor_profiles"), "cnt") == 0);
                  CHECK(s.eligible(1));
                  CHECK(s.eligible(2));
                  CHECK(!s.can_recommend(1));
@@ -2244,6 +2516,63 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
                  CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM audit WHERE action='test'"), "cnt") == 1);
                  CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM message_cleanup"), "cnt") == 0);
                  CHECK(text(s.one("PRAGMA integrity_check"), "integrity_check") == "ok");
+             }
+         });
+    // Рекомендованный пользователь не может опубликовать адрес поручителя от своего имени.
+    test("directory_address_does_not_disclose_sponsor",
+         []
+         {
+             Registry x;
+             x.recommend(2);
+             x.s.accept_profile(2);
+             CHECK(!exists(x.s.profile_address(2)));
+             rejected([&] { x.s.share_profile_field(2, "address", true, "1", "137"); });
+             CHECK(!exists(x.s.directory_card(2)));
+             x.s.set_profile_field(2, "name", "Тестовый сосед");
+             x.s.share_profile_field(2, "name", true);
+             CHECK(text(x.s.directory_card(2), "house").empty());
+         });
+    // Воспроизводим схему 2 удалением только объектов схемы 3; сохраняем реальные записи прежнего реестра.
+    test("migration_v2_preserves_existing_registry",
+         []
+         {
+             auto dir = std::filesystem::temp_directory_path() / ("jk_migrate2_" + random_hex(6));
+             std::filesystem::create_directories(dir);
+             struct Clean
+             {
+                 std::filesystem::path p;
+                 ~Clean() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+             } clean{dir};
+             const auto file = dir / "registry.sqlite3";
+             const auto t = test_time();
+             Id rid = 0;
+             {
+                 Store s(file, [=] { return t; });
+                 s.bind(-100123, 99, 90);
+                 for (Id id : {1, 2})
+                 {
+                     s.observe(O{{"id", id}, {"first_name", "Тест"}}, true);
+                     s.consent(id);
+                     s.membership(id, true, "member");
+                 }
+                 s.verify(99, 1, "1", "137", "personal");
+                 auto invite = s.new_invite(1, "tenant");
+                 rid = invite.first;
+                 CHECK(s.claim(2, invite.second) == rid);
+                 s.accept(2, rid);
+                 s.confirm(1, rid);
+                 s.execute("DROP VIEW neighbor_directory");
+                 s.execute("DROP TABLE neighbor_profiles");
+                 s.execute("PRAGMA user_version=2");
+             }
+             {
+                 Store s(file, [=] { return t; });
+                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 3);
+                 CHECK(s.eligible(1) && s.eligible(2));
+                 CHECK(text(s.rec(rid), "status") == "active");
+                 CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM neighbor_profiles"), "cnt") == 0);
+                 CHECK(text(s.one("PRAGMA integrity_check"), "integrity_check") == "ok");
+                 CHECK(s.all("PRAGMA foreign_key_check").empty());
              }
          });
     std::cout << "Passed: " << passed << ", failed: " << failed << '\n';

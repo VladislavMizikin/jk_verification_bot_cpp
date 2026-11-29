@@ -256,6 +256,36 @@ public:
      */
     bool eligible(Id uid);
 
+    /// @brief Версия и срок согласия тестового профиля; не являются утверждённым регламентом эксплуатации.
+    static constexpr Id PROFILE_CONSENT_VERSION = 1;
+    static constexpr Id PROFILE_TEST_DAYS = 365;
+
+    /// @brief Действующая запись добровольного профиля (не основание допуска).
+    J profile(Id uid);
+    /// @brief Создать или продлить профиль только после явного согласия проверенного пользователя.
+    void accept_profile(Id uid);
+    /// @brief Записать проверенное добровольное поле name, phone или birthday; пустое значение удаляет его.
+    void set_profile_field(Id uid, std::string_view field, std::string value);
+    /// @brief Адрес собственной действующей верификации; адрес поручителя не предоставляется.
+    J profile_address(Id uid);
+    /// @brief Разрешить либо прекратить предоставление одного поля. Адрес сверяется с показанным при согласии.
+    void share_profile_field(Id uid, std::string_view field, bool allow,
+                             std::string_view house = {}, std::string_view apartment = {});
+    /// @brief Установить отдельный режим поздравлений off, private или group.
+    void profile_greeting(Id uid, std::string_view mode);
+    /// @brief Удалить дополнительные данные и их согласия; основания допуска не меняются.
+    void delete_profile(Id uid);
+    /// @brief Удалить профили с истёкшим сроком; возвращает ID удалённых записей для очистки экранов.
+    A expire_profiles();
+    /// @brief Только разрешённые поля одной карточки; null при отсутствии действующего согласия.
+    J directory_card(Id uid);
+    /// @brief До 11 совпадений для поиска по разрешённому имени или адресу, без телефонов.
+    A directory_search(std::string_view house, std::string_view apartment, std::string_view name);
+    /// @brief Кандидаты на поздравление по дню и месяцу; не выдаёт телефоны и адреса.
+    A birthday_candidates(std::string_view month_day, std::string_view day);
+    /// @brief Зафиксировать единственную попытку поздравления до сетевой отправки, с защитой от отката даты.
+    bool claim_birthday(Id uid, std::string_view month_day, std::string_view day, std::string_view mode);
+
     /**
      * @brief Получить причину возможного исключения с учётом кампании, отсрочек и защищённых ролей.
      * @return Пустая строка при отсутствии оснований для исключения. Это локальная оценка,

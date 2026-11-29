@@ -43,7 +43,7 @@ class Bot
         Id user{}, message{}, callback_message{};
         std::string first_name;
         J account, active_message;
-        bool navigation_view{};
+        bool navigation_view{}, private_data{};
     } screen_;
 
     /// @brief Текст сообщения и явно сформированные сущности (без интерпретации пользовательского ввода как HTML).
@@ -65,6 +65,7 @@ class Bot
         // и выбранный через Telegram аккаунт до согласия проверяемого.
         O content;
         J picked_account;
+        bool private_data{};
     };
 
     /// @brief Экран и история навигации в памяти; допуском владеет Store.
@@ -156,6 +157,31 @@ class Bot
 
     /// @brief Закрепить приглашение по хешу, завершить черновик и показать его кандидату.
     void claim(Id uid, std::string_view hash);
+
+    /// @brief Обработать кнопки добровольного профиля и справочника; false для остальных команд.
+    bool profile_callback(Id uid, const std::vector<std::string>& args);
+    /// @brief Обработать текст/свой контакт в текущем шаге добровольного профиля или поиска.
+    bool profile_message(Id uid, const J& message, const std::string& value);
+    /// @brief Показать дополнительные данные владельцу профиля, не завися от членства в группе.
+    void profile_menu(Id uid);
+    /// @brief Показать проект согласия на добровольное хранение отдельно от верификации.
+    void profile_consent(Id uid);
+    /// @brief Показать сведения о данных и способ обращения к оператору.
+    void privacy_menu(Id uid);
+    /// @brief Проверить тестовый режим, действующее основание и текущее членство получателя.
+    void require_directory(Id uid);
+    /// @brief Открыть поиск в контактной книге.
+    void directory_menu(Id uid);
+    /// @brief Показать до десяти найденных карточек без телефонов и скрытых полей.
+    void directory_results(Id uid, std::string_view house, std::string_view apartment, std::string_view name);
+    /// @brief Показать только разрешённые поля одной карточки с повторной сетевой проверкой получателя.
+    void directory_detail(Id uid, Id target);
+    /// @brief Аннулировать активный экран справочника и поставить сообщение в существующую очередь очистки.
+    void close_directory(Id uid);
+    /// @brief Убрать активные результаты поиска и карточки при отзыве согласия/изменении поля.
+    void invalidate_directory(Id target);
+    /// @brief Обработать истечение тестовых согласий и поздравления по московской дате.
+    void profile_tick();
 
     /// @brief Начать подачу заявки собственника с выбора дома.
     void application(Id uid);

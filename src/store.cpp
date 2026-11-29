@@ -144,12 +144,13 @@ Store::Store(const std::filesystem::path& file, std::function<Id()> clock) : clo
     try
     {
         check(r, db_);
-        check(sqlite3_exec(db_, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;",
+        check(sqlite3_exec(db_, "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON;",
                            nullptr, nullptr, nullptr),
               db_);
-        // Схема 2 дополняет прежний реестр; основания допуска и журнал не пересоздаются.
+        // Последовательные миграции дополняют прежний реестр; основания допуска и журнал не пересоздаются.
+        // secure_delete очищает освобождаемые ячейки, но не заменяет шифрование/WAL и регламент резервирования.
         auto v = n(one("PRAGMA user_version"), "user_version");
-        if (v < 0 || v > 2)
+        if (v < 0 || v > 3)
         {
             throw std::runtime_error("Неподдерживаемая версия базы.");
         }
@@ -170,6 +171,28 @@ Store::Store(const std::filesystem::path& file, std::function<Id()> clock) : clo
                 execute("UPDATE recommendations SET pending_category=NULL,pending_reason=NULL "
                         "WHERE status='active' AND sponsor IN (SELECT id FROM users WHERE present=0)");
                 execute("PRAGMA user_version=2");
+            }
+            if (v < 3)
+            {
+                // Добровольный профиль отделён от оснований доступа и не создаётся при миграции.
+                check(sqlite3_exec(db_, R"SQL(
+CREATE TABLE neighbor_profiles(
+    user_id INTEGER PRIMARY KEY REFERENCES users(id), consent_version INTEGER NOT NULL,
+    consent_at INTEGER NOT NULL, expires INTEGER NOT NULL,
+    full_name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', birthday TEXT NOT NULL DEFAULT '',
+    share_name_at INTEGER, share_phone_at INTEGER, share_address_at INTEGER,
+    house TEXT NOT NULL DEFAULT '', apartment TEXT NOT NULL DEFAULT '',
+    birthday_mode TEXT NOT NULL DEFAULT 'off' CHECK(birthday_mode IN ('off','private','group')),
+    birthday_consent_at INTEGER, last_greeting_day TEXT NOT NULL DEFAULT '');
+CREATE VIEW neighbor_directory AS SELECT user_id,expires,
+    CASE WHEN share_name_at IS NOT NULL THEN full_name ELSE '' END AS name,
+    CASE WHEN share_phone_at IS NOT NULL THEN phone ELSE '' END AS phone,
+    CASE WHEN share_address_at IS NOT NULL THEN house ELSE '' END AS house,
+    CASE WHEN share_address_at IS NOT NULL THEN apartment ELSE '' END AS apartment
+    FROM neighbor_profiles WHERE (share_name_at IS NOT NULL AND full_name<>'') OR
+         (share_address_at IS NOT NULL AND house<>'' AND apartment<>'');
+PRAGMA user_version=3;
+)SQL", nullptr, nullptr, nullptr), db_);
             }
             tx.commit();
         }

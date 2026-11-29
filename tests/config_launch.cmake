@@ -53,6 +53,18 @@ file(WRITE "${local}/config.json" "${native_invalid}")
 expect_error("native_ca должен иметь логический тип" "${root}/local" "${home}" "${root}/local"
              --local-config --check)
 
+# Дополнительные функции включаются только явным логическим параметром.
+foreach(flag IN ITEMS true false)
+    string(JSON cfg SET "${valid}" neighbor_features_test_only "${flag}")
+    file(WRITE "${local}/config.json" "${cfg}")
+    expect_error("TELEGRAM_BOT_TOKEN" "${root}/local" "${home}" "${root}/local" --local-config --check)
+endforeach()
+foreach(flag IN ITEMS [=["true"]=] 1 null)
+    string(JSON cfg SET "${valid}" neighbor_features_test_only "${flag}")
+    file(WRITE "${local}/config.json" "${cfg}")
+    expect_error("neighbor_features_test_only" "${root}/local" "${home}" "${root}/local" --local-config --check)
+endforeach()
+
 # Обязательный прокси проверяется до чтения токена, а резервная копия остаётся автономной.
 file(WRITE "${local}/config.json" "${valid}")
 expect_error("--require-socks5: задайте socks5_proxy" "${root}/local" "${home}" "${root}/local"

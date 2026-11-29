@@ -323,6 +323,27 @@ void Bot::feedback(Id uid, std::string msg)
     const auto old = n(user, "screen_message");
     auto& nav = navigation_[uid];
     O base;
+    const auto step = text(s_.flow(uid), "step");
+    const bool private_data = screen_.private_data || nav.private_data || step.starts_with("profile_") ||
+                              step.starts_with("directory_") || step == "privacy";
+    if (private_data)
+    {
+        // Не воспроизводим сохранённое имя, телефон или адрес после ошибки доступа.
+        screen_.private_data = true;
+        screen_.message = old;
+        screen_.callback_message = 0;
+        try
+        {
+            A rows{row(button("Мой профиль", "profile_open")), row(button("Персональные данные", "privacy_open"))};
+            rows.push_back(row(button("Главное меню", "menu")));
+            send(uid, "Ошибка: " + msg + "\nПовторите ввод или откройте нужный раздел.", rows);
+        }
+        catch (const ApiError& e)
+        {
+            std::cerr << "Диагностика не доставлена: " << e.what() << '\n';
+        }
+        return;
+    }
     if (old > 0 && nav.message == old && !nav.content.empty())
     {
         base = nav.content;
@@ -519,7 +540,9 @@ void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
                    {delivered, reply_keyboard ? 2 : 1, uid});
         nav.message = delivered;
         nav.fingerprint = fingerprint;
-        nav.content = args;
+        nav.private_data = screen_.private_data;
+        if (screen_.private_data) nav.content.clear();
+        else nav.content = args;
     }
     if (old != delivered)
     {
@@ -916,6 +939,14 @@ void Bot::menu(Id uid)
     if (role(uid) != "user")
     {
         rows.push_back(row(button("Администрирование", "admin")));
+    }
+    if (cfg_.neighbor_features_test_only || exists(s_.profile(uid)))
+    {
+        if (s_.eligible(uid) || exists(s_.profile(uid)))
+            rows.push_back(row(button("Мой профиль", "profile_open")));
+        if (cfg_.neighbor_features_test_only && s_.eligible(uid))
+            rows.push_back(row(button("Контактная книга соседей", "directory_open")));
+        rows.push_back(row(button("Персональные данные", "privacy_open")));
     }
     rows.push_back(row(button("Мои данные / ID", "mydata")));
     rows.push_back(row(link("Связаться с владельцем", contact_url_)));
@@ -1940,6 +1971,10 @@ void Bot::callback(Id uid, std::string_view data)
         send(uid, "Без согласия проверка не проводится. /start — вернуться.");
         return;
     }
+    if (profile_callback(uid, a))
+    {
+        return;
+    }
     if (!exists(get(u, "consent_at")))
     {
         policy(uid);
@@ -2481,6 +2516,11 @@ void Bot::message(const J& m)
             }
             args[0].resize(at);
         }
+        if (args.size() == 1 && (args[0] == "/profile" || args[0] == "/privacy" || args[0] == "/directory"))
+        {
+            profile_callback(uid, {args[0] == "/profile" ? "profile_open" : args[0] == "/privacy" ? "privacy_open" : "directory_open"});
+            return;
+        }
         if (args[0] == "/id")
         {
             send(uid, "Ваш Telegram ID: " + idstr(uid));
@@ -2539,6 +2579,10 @@ void Bot::message(const J& m)
         {
             command(uid, args);
         }
+        return;
+    }
+    if (profile_message(uid, m, msg))
+    {
         return;
     }
     if (msg.empty())
@@ -2730,6 +2774,7 @@ void Bot::member_update(const J& event)
     auto m = get(event, "new_chat_member");
     auto uid = s_.observe(get(m, "user"));
     s_.membership(uid, present(m), text(m, "status"));
+    if (!present(m)) close_directory(uid);
     // Внешняя блокировка имеет приоритет: бот не вправе автоматически отменять решение администратора.
     if (text(m, "status") == "kicked" && n(get(event, "from"), "id") != n(me_, "id"))
     {
@@ -2863,6 +2908,8 @@ void Bot::dispatch(const J& up)
             {
                 uid = n(user, "id");
                 screen_.user = uid;
+                const auto step = text(s_.flow(uid), "step");
+                screen_.private_data = step.starts_with("profile_") || step.starts_with("directory_") || step == "privacy";
                 screen_.account = user;
                 screen_.first_name = text(user, "first_name");
             }
@@ -2890,6 +2937,8 @@ void Bot::dispatch(const J& up)
             }
             uid = s_.observe(user, true);
             screen_.user = uid;
+            const auto step = text(s_.flow(uid), "step");
+            screen_.private_data = step.starts_with("profile_") || step.starts_with("directory_") || step == "privacy";
             screen_.first_name = text(user, "first_name");
             screen_.account = user;
             // Ссылку приглашения нельзя восстановить из хеша в базе. Оставляем это сообщение
@@ -2919,7 +2968,7 @@ void Bot::dispatch(const J& up)
                     cmd == "myrecs" || cmd == "incoming" || cmd == "apps" || cmd == "app" ||
                     cmd == "rec" || cmd == "owners" || cmd == "registryrecs" || cmd == "status" ||
                     cmd == "join" || cmd == "ownrenewask" || cmd == "revokeask" || cmd == "apply" ||
-                    cmd == "manual";
+                    cmd == "manual" || cmd == "profile_open" || cmd == "privacy_open" || cmd == "directory_open";
                 if (!navigation)
                 {
                     throw RuleError("Эта кнопка устарела. Откройте актуальный раздел.");
@@ -3176,6 +3225,9 @@ void Bot::check_poll_gap()
 void Bot::tick()
 {
     s_.expire();
+    // Истечение добровольного согласия не должно зависеть от доступности Telegram.
+    if (s_.time() >= s_.number("last_poll_at"))
+        for (const auto& p : s_.expire_profiles()) invalidate_directory(n(p, "user_id"));
     cleanup_invites();
     cleanup_messages();
     check_poll_gap();
@@ -3190,6 +3242,7 @@ void Bot::tick()
         return;
     }
     reminders();
+    profile_tick();
     // Ограничиваем число сетевых операций допуска за проход; отложенные ошибки повторяем позже.
     int access_budget = 5;
     for (auto& u : s_.all("SELECT id FROM users WHERE (join_pending=1 OR managed_ban=1) AND retry_at<=? "

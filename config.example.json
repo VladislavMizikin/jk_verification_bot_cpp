@@ -7,5 +7,6 @@
   "policy_url": "",
   "tick_seconds": 30,
   "native_ca": false,
+  "neighbor_features_test_only": false,
   "socks5_proxy": ""
 }
