@@ -195,6 +195,10 @@ O Bot::message_args(Id uid, ScreenText msg, A rows)
             if (uid > 0 && (text(btn, "callback_data") == "join" ||
                             (!join_url.empty() && text(btn, "url") == join_url)))
             {
+                if (!s_.eligible(uid))
+                {
+                    continue;
+                }
                 if (!membership_checked)
                 {
                     membership_checked = true;
@@ -311,23 +315,89 @@ void Bot::cleanup_messages()
 
 void Bot::feedback(Id uid, std::string msg)
 {
-    if (!b(s_.user(uid), "started"))
+    const auto user = s_.user(uid);
+    if (!b(user, "started"))
     {
         return;
     }
-    const auto previous = n(s_.user(uid), "feedback_message");
+    const auto old = n(user, "screen_message");
+    auto& nav = navigation_[uid];
+    O base;
+    if (old > 0 && nav.message == old && !nav.content.empty())
+    {
+        base = nav.content;
+    }
+    else if (old > 0 && n(screen_.active_message, "message_id") == old)
+    {
+        // После перезапуска содержимое действующей кнопочной карточки приходит в callback_query.
+        base["text"] = text(screen_.active_message, "text");
+        for (const auto key : {"entities", "reply_markup"})
+        {
+            if (exists(get(screen_.active_message, key)))
+            {
+                base[key] = get(screen_.active_message, key);
+            }
+        }
+    }
+    // Диагностика не должна удалять отдельное уведомление или приглашение,
+    // с которого поступило устаревшее действие.
+    screen_.callback_message = 0;
+    screen_.message = old;
     try
     {
-        auto mid = n(api_.call("sendMessage", message_args(uid, std::move(msg), back())), "message_id");
-        if (mid > 0)
+        if (base.empty())
         {
-            s_.execute("UPDATE users SET feedback_message=? WHERE id=?", {mid, uid});
-            erase_message(uid, previous, true);
+            const auto f = s_.flow(uid);
+            const auto step = text(f, "step");
+            if (step == "manual_target" || step == "manual_pick" || step == "manual_house" ||
+                step == "manual_apartment" || step == "manual_method" || step == "manual_date")
+            {
+                // Текст предыдущего экрана не хранится в БД. Восстанавливаем мастер по черновику.
+                manual_prompt(uid, f.as_object(), step, msg);
+                return;
+            }
+            base["text"] = "Повторите ввод или откройте главное меню.";
         }
+        ScreenText display(text(base, "text"));
+        display.entities = arr(get(base, "entities"));
+        // Сущности остаются на прежних смещениях; при длинном экране сохраняем саму диагностику.
+        if (utf16_size(display.body) + utf16_size(msg) > 3800)
+        {
+            display = ScreenText("Повторите действие или откройте главное меню.");
+        }
+        display.body += "\n\nОшибка: " + msg;
+        O markup;
+        A rows;
+        if (get(base, "reply_markup").is_object())
+        {
+            markup = get(base, "reply_markup").as_object();
+            if (markup.contains("inline_keyboard"))
+            {
+                rows = arr(get(markup, "inline_keyboard"));
+                markup.clear();
+            }
+        }
+        // Кнопки повторно фильтруются по текущему допуску и членству.
+        send(uid, std::move(display), std::move(rows), 0, std::move(markup));
+        // Следующая ошибка заменит эту диагностику, а не допишется к ней.
+        nav.content["text"] = text(base, "text");
+        if (exists(get(base, "entities"))) nav.content["entities"] = get(base, "entities");
     }
     catch (const ApiError& e)
     {
         std::cerr << "Диагностика не доставлена: " << e.what() << '\n';
+    }
+    catch (const RuleError&)
+    {
+        // При утрате полномочий не восстанавливаем административный мастер.
+        try
+        {
+            send(uid, std::move(msg), back());
+        }
+        catch (const ApiError& e)
+        {
+            std::cerr << "Диагностика не доставлена: " << e.what() << '\n';
+        }
     }
 }
 
@@ -449,6 +519,7 @@ void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
                    {delivered, reply_keyboard ? 2 : 1, uid});
         nav.message = delivered;
         nav.fingerprint = fingerprint;
+        nav.content = args;
     }
     if (old != delivered)
     {
@@ -518,29 +589,46 @@ void Bot::require_sponsor(Id uid)
     }
 }
 
-J Bot::manual_user(Id uid)
+J Bot::manual_user(Id uid, bool picked)
 {
+    const auto known = s_.user(uid);
+    if (b(known, "is_bot") || b(known, "blocked"))
+    {
+        throw RuleError("Выбранный аккаунт нельзя верифицировать.");
+    }
     J account;
     try
     {
         auto member = live(uid);
         account = get(member, "user");
-        if (!present(member) && !b(s_.user(uid), "started"))
+        if (!present(member) && !b(known, "started") && !picked)
         {
-            throw RuleError("Пользователь должен состоять в группе или сначала открыть бота.");
+            throw RuleError("Аккаунт недоступен по ID. Выберите пользователя средствами Telegram.");
         }
     }
     catch (const ApiError& e)
     {
-        if (e.api != 400 || e.transport || !b(s_.user(uid), "started"))
+        if (e.api != 400 || e.transport)
         {
             throw;
         }
-        // Вне группы известный личный чат также можно проверить по числовому ID.
-        account = api_.call("getChat", {{"chat_id", uid}});
-        if (n(account, "id") != uid || text(account, "type") != "private")
+        if (b(known, "started"))
         {
-            throw RuleError("Не удалось подтвердить аккаунт пользователя.");
+            account = api_.call("getChat", {{"chat_id", uid}});
+            if (n(account, "id") != uid || text(account, "type") != "private")
+            {
+                throw RuleError("Не удалось подтвердить аккаунт пользователя.");
+            }
+        }
+        else if (picked)
+        {
+            // Telegram сам передал ID человека из запроса с user_is_bot=false.
+            // Bot API может не знать этот аккаунт; отсутствие сетевого доступа не означает членство.
+            account = O{{"id", uid}, {"is_bot", false}};
+        }
+        else
+        {
+            throw RuleError("Аккаунт недоступен по ID. Выберите пользователя средствами Telegram.");
         }
     }
     if (n(account, "id") != uid || b(account, "is_bot") || b(s_.user(uid), "is_bot") ||
@@ -552,37 +640,70 @@ J Bot::manual_user(Id uid)
     return account;
 }
 
+J Bot::manual_account(Id actor, Id target, bool picked)
+{
+    auto account = manual_user(target, picked);
+    const auto& selected = navigation_[actor].picked_account;
+    if (picked && !get(account, "first_name").is_string() && n(selected, "id") == target)
+    {
+        // Имя из users_shared используется как представление выбора, а не доказательство
+        // актуальности username. До подтверждения согласия оно не попадает в реестр.
+        account = selected;
+    }
+    return account;
+}
+
 Id Bot::manual_target(std::string_view value)
 {
-    if (!value.starts_with('@'))
+    if (value.starts_with('@'))
     {
-        const auto uid = uid_value(value);
-        manual_user(uid);
-        return uid;
+        throw RuleError("Глобальный поиск @имени через Bot API недоступен. Нажмите «Выбрать пользователя» "
+                        "и найдите аккаунт по имени или @username в Telegram.");
     }
+    const auto uid = uid_value(value);
+    manual_user(uid);
+    return uid;
+}
+
+Id Bot::registry_target(std::string_view value)
+{
     auto name = std::string(value.substr(1));
-    if (!std::regex_match(name, std::regex("[A-Za-z0-9_]{1,32}")))
+    if (!value.starts_with('@') || !std::regex_match(name, std::regex("[A-Za-z0-9_]{1,32}")))
     {
-        throw RuleError("Введите @имя пользователя или числовой Telegram ID.");
+        throw RuleError("Введите известное реестру @имя пользователя или числовой Telegram ID.");
     }
     Id match = 0;
     for (const auto& u : s_.all("SELECT id FROM users WHERE username=? COLLATE NOCASE AND consent_at IS NOT NULL",
                                 {name}))
     {
         const auto uid = n(u, "id");
-        auto account = manual_user(uid);
+        // Для локального поиска не требуется членство или личный чат, но имя должно
+        // быть подтверждено текущим объектом пользователя, а не только записью SQLite.
+        J account;
+        try
+        {
+            account = get(live(uid), "user");
+        }
+        catch (const ApiError& e)
+        {
+            if (e.api != 400 || e.transport) throw;
+            if (!b(s_.user(uid), "started")) continue;
+            account = api_.call("getChat", {{"chat_id", uid}});
+            if (n(account, "id") != uid || text(account, "type") != "private") continue;
+            s_.observe(account);
+        }
         if (lower(text(account, "username")) == lower(name))
         {
             if (match)
             {
-                throw RuleError("Имя неоднозначно. Выберите пользователя средствами Telegram.");
+                throw RuleError("Имя неоднозначно. Укажите числовой ID записи реестра.");
             }
             match = uid;
         }
     }
     if (!match)
     {
-        throw RuleError("Имя не подтверждено. Выберите пользователя средствами Telegram или попросите его открыть бота.");
+        throw RuleError("Имя не подтверждено в реестре. Это не глобальный поиск Telegram.");
     }
     return match;
 }
@@ -729,6 +850,7 @@ void Bot::menu(Id uid)
         return;
     }
     s_.flow(uid, O{});
+    navigation_[uid].picked_account = {};
     s_.expire();
     auto o = s_.active_owner(uid), r = s_.valid_rec(uid), a = s_.application(uid);
     A rows;
@@ -1011,6 +1133,7 @@ void Bot::admin_menu(Id uid)
 {
     require(uid);
     s_.flow(uid, O{});
+    navigation_[uid].picked_account = {};
     send(uid, "Администрирование. /help — все команды.",
          {row(button("Заявки", "apps")), row(button("Ручная верификация", "manual")),
           row(button("Собственники", "owners")), row(button("Рекомендации", "registryrecs")),
@@ -1149,7 +1272,7 @@ void Bot::app_detail(Id uid, Id target)
           row(button("Отклонить", "rejectask:" + idstr(target))), row(button("Администрирование", "admin"))});
 }
 
-void Bot::manual_prompt(Id actor, O state, std::string_view step)
+void Bot::manual_prompt(Id actor, O state, std::string_view step, std::string_view error)
 {
     require(actor);
     // Каждому экрану соответствует новый идентификатор: старые кнопки не меняют текущий черновик.
@@ -1164,10 +1287,15 @@ void Bot::manual_prompt(Id actor, O state, std::string_view step)
     if (step == "manual_target")
     {
         state.erase("target");
+        state.erase("picked");
+        state.erase("request_id");
+        navigation_[actor].picked_account = {};
         state.erase("house");
         state.erase("apartment");
         state.erase("method");
-        msg = "Кого подтверждаем?\n\nВведите @имя пользователя или Telegram ID, либо выберите аккаунт в Telegram.";
+        msg = "Кого подтверждаем?\n\nВыберите аккаунт в Telegram: поиск по имени, @username или контактам. "
+              "Предварительный запуск бота пользователем не требуется.\n"
+              "Для известного аккаунта также можно ввести числовой Telegram ID.";
         rows.push_back(row(button("Подтвердить себя", "manual_self:" + nonce)));
         rows.push_back(row(button("Выбрать пользователя", "manual_pick:" + nonce)));
     }
@@ -1176,13 +1304,17 @@ void Bot::manual_prompt(Id actor, O state, std::string_view step)
         const Id request = std::stoll(random_hex(4), nullptr, 16) & 0x7fffffff;
         state["request_id"] = request;
         s_.flow(actor, state);
-        send(actor, "Выберите пользователя в Telegram или нажмите «Отмена выбора».", {}, 0,
+        msg = "Выберите пользователя в Telegram или нажмите «Отмена выбора».";
+        const auto base = msg;
+        if (!error.empty()) msg += "\n\nОшибка: " + std::string(error);
+        send(actor, msg, {}, 0,
              O{{"keyboard", A{row(O{{"text", "Выбрать аккаунт"},
                                    {"request_users", O{{"request_id", request}, {"user_is_bot", false},
                                                        {"max_quantity", 1}, {"request_name", true},
                                                        {"request_username", true}}}}),
                               row(O{{"text", "Отмена выбора"}})}},
                {"resize_keyboard", true}, {"one_time_keyboard", true}});
+        if (!error.empty()) navigation_[actor].content["text"] = base;
         return;
     }
     else if (step == "manual_house")
@@ -1190,7 +1322,15 @@ void Bot::manual_prompt(Id actor, O state, std::string_view step)
         state.erase("house");
         state.erase("apartment");
         state.erase("method");
-        msg = "Собственник: " + label(n(state, "target")) + "\nВыберите дом:";
+        auto target = n(state, "target");
+        auto name = label(target);
+        const auto& selected = navigation_[actor].picked_account;
+        if (b(state, "picked") && n(selected, "id") == target)
+        {
+            auto selected_name = trim(text(selected, "first_name") + " " + text(selected, "last_name"));
+            if (!selected_name.empty()) name = selected_name;
+        }
+        msg = "Собственник: " + name + "\nВыберите дом:";
         for (const auto& kv : cfg_.houses)
         {
             rows.push_back(
@@ -1225,7 +1365,10 @@ void Bot::manual_prompt(Id actor, O state, std::string_view step)
     }
     rows.push_back(row(button("Отмена", "manual_cancel:" + nonce)));
     s_.flow(actor, state);
+    const auto base = msg;
+    if (!error.empty()) msg += "\n\nОшибка: " + std::string(error);
     send(actor, msg, rows);
+    if (!error.empty()) navigation_[actor].content["text"] = base;
 }
 
 void Bot::manual_callback(Id actor, const std::vector<std::string>& a)
@@ -1279,6 +1422,8 @@ void Bot::manual_callback(Id actor, const std::vector<std::string>& a)
     else if (cmd == "manual_self" && step == "manual_target")
     {
         state["target"] = actor;
+        state.erase("picked");
+        navigation_[actor].picked_account = {};
         manual_prompt(actor, state, "manual_house");
     }
     else if (cmd == "manual_house" && step == "manual_house")
@@ -1314,7 +1459,9 @@ void Bot::verify_prompt(Id actor, Id target, std::string h, std::string a, std::
                         std::string date, Id revision, bool manual)
 {
     require(actor);
-    const auto account = manual_user(target);
+    const auto previous = s_.flow(actor);
+    const bool picked = manual && n(previous, "target") == target && b(previous, "picked");
+    const auto account = manual_account(actor, target, picked);
     house(h);
     a = apartment(a);
     if (method != "personal" && method != "online")
@@ -1339,6 +1486,7 @@ void Bot::verify_prompt(Id actor, Id target, std::string h, std::string a, std::
                      {"date", date},
                      {"revision", revision},
                      {"manual", manual},
+                     {"picked", picked},
                      {"nonce", nonce}});
     A rows{row(button("Подтверждаю собственника", "verifyok:" + nonce))};
     if (manual)
@@ -1432,7 +1580,7 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
     if (cmd == "/help" || cmd == "/admin")
     {
         require(uid);
-        send(uid, "/apps — заявки\n/verify ID/@имя ДОМ КВАРТИРА personal\n/verify ID/@имя ДОМ КВАРТИРА online "
+        send(uid, "/apps — заявки\n/verify ID ДОМ КВАРТИРА personal\n/verify ID ДОМ КВАРТИРА online "
              "ГГГГ-ММ-ДД\n/reject ID — отказ\n/revokeowner ID — отзыв\n/find ID/@имя — реестр\n/owners "
              "[страница] — собственники\n/recs [страница] — рекомендации\n/delegate ID, /undelegate ID "
              "— полномочия\n/link — приглашение с заявкой\n/begin ДНИ — первичная проверка\n/extend ДНИ "
@@ -1520,7 +1668,7 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
     {
         require(uid);
         require_size(args, 2);
-        auto target = args[1].starts_with('@') ? manual_target(args[1]) : uid_value(args[1]);
+        auto target = args[1].starts_with('@') ? registry_target(args[1]) : uid_value(args[1]);
         auto u = s_.user(target), o = s_.owner(target);
         ScreenText display("");
         append_user(display, target, true);
@@ -2193,9 +2341,10 @@ void Bot::callback(Id uid, std::string_view data)
                 throw RuleError("Заявка изменилась. Рассмотрите её повторно.");
             }
         }
-        auto account = manual_user(target);
+        auto account = manual_account(uid, target, b(f, "manual") && b(f, "picked"));
         s_.verify(uid, target, text(f, "house"), text(f, "apartment"), text(f, "method"), text(f, "date"));
         s_.observe(account);
+        navigation_[uid].picked_account = {};
         s_.flow(uid, O{});
         if (target != uid)
         {
@@ -2305,9 +2454,18 @@ void Bot::message(const J& m)
             throw RuleError("Выбор устарел. Начните ручную верификацию заново.");
         }
         auto target = uid_value(idstr(n(users.front(), "user_id")));
-        manual_user(target);
+        const auto account = manual_user(target, true);
+        O selected{{"id", target}, {"is_bot", false}};
+        for (const auto key : {"first_name", "last_name", "username"})
+        {
+            const auto value = text(users.front(), key);
+            if (!value.empty() && utf8_length(value) <= 100) selected[key] = value;
+        }
+        // Полный объект User имеет приоритет над метаданными выбора.
+        navigation_[uid].picked_account = get(account, "first_name").is_string() ? account : J(selected);
         auto next = state.as_object();
         next["target"] = target;
+        next["picked"] = true;
         next.erase("request_id");
         manual_prompt(uid, next, "manual_house");
         return;
@@ -2438,6 +2596,7 @@ void Bot::message(const J& m)
         else if (step == "manual_target")
         {
             state["target"] = manual_target(msg);
+            state.erase("picked");
             manual_prompt(uid, state, "manual_house");
         }
         else if (step == "manual_pick")
@@ -2747,6 +2906,7 @@ void Bot::dispatch(const J& up)
                 if (n(state, "screen_message") == mid && n(state, "screen_kind") == 1 && !body.empty())
                 {
                     screen_.message = mid;
+                    screen_.active_message = m;
                 }
             }
             // Старое сообщение может открыть актуальный раздел, но не подтверждать действие.

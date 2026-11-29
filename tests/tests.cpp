@@ -111,6 +111,8 @@ struct FakeApi : Api
     std::map<Id, std::string> usernames{{10, "owner_test"}};
     std::map<Id, std::string> names;
     std::set<Id> restricted_members;
+    // Telegram может вернуть ID при users_shared, но не разрешить getChatMember.
+    std::set<Id> inaccessible_accounts;
     bool delete_denied = false;
     Id markup_rejections = 0;
     // Храним реальные для имитации идентификаторы и содержимое сообщений по чатам.
@@ -150,6 +152,7 @@ struct FakeApi : Api
         }
         if (m == "getChatMember")
         {
+            if (inaccessible_accounts.contains(id)) throw ApiError(std::string(m), 400, 400, 0);
             auto it = members.find(id);
             return O{{"status", it == members.end() ? "left" : it->second},
                      {"user", account(id)},
@@ -1290,7 +1293,7 @@ int main()
              x.press(10, "ЕГРН предъявлена лично");
              x.press(10, "Подтверждаю собственника");
              CHECK(n(x.api.last_message(10), "message_id") == after_apartment);
-             CHECK(x.api.count("sendMessage", 10) == 4);
+             CHECK(x.api.count("sendMessage", 10) == 3);
              CHECK(x.s.eligible(40));
          });
     // При переходах между разделами редактируется один экран, а «Назад» восстанавливает иерархию.
@@ -1666,7 +1669,7 @@ int main()
              auto sent = x.api.count("sendMessage", 40);
              x.cb(40, old);
              CHECK(x.s.occupied(40) == 1);
-             CHECK(x.api.count("sendMessage", 40) == sent + 2); // Неудачная доставка ссылки и диагностика.
+             CHECK(x.api.count("sendMessage", 40) == sent + 1); // Неудачная доставка ссылки; диагностика редактирует экран.
              CHECK(text(x.api.last_message(40), "text").find("Ошибка связи") != std::string::npos);
              x.api.fail.clear();
              x.cb(40, old);
@@ -1975,8 +1978,8 @@ int main()
              CHECK(!x.s.occupied(40));
              CHECK(!x.s.can_recommend(40));
          });
-    // Имя сохраняется после согласия, разрешается без учёта регистра и сверяется с живым аккаунтом.
-    test("manual_username_resolution_and_reassignment",
+    // Поиск в реестре не подменяет глобальное разрешение имени для ручной проверки.
+    test("registry_username_resolution_and_reassignment",
          []
          {
              Scenario x;
@@ -1985,18 +1988,24 @@ int main()
              CHECK(text(x.s.user(40), "username").empty());
              x.press(40, "Согласен, продолжить");
              CHECK(text(x.s.user(40), "username") == "neighbor_test");
-             x.msg(10, "/start");
-             x.cb(10, "manual");
-             x.msg(10, "@NEIGHBOR_TEST");
-             CHECK(n(x.s.flow(10), "target") == 40);
-             x.press(10, "Назад");
+             x.msg(10, "/find @NEIGHBOR_TEST");
+             CHECK(text(x.api.last_message(10), "text").find("ID 40") != std::string::npos);
              x.api.usernames[40] = "changed_test";
-             x.msg(10, "@neighbor_test");
-             CHECK(text(x.s.flow(10), "step") == "manual_target");
+             x.msg(10, "/find @neighbor_test");
+             CHECK(text(x.api.last_message(10), "text").find("Имя не подтверждено в реестре") != std::string::npos);
              CHECK(text(x.s.user(40), "username") == "changed_test");
-             CHECK(!exists(x.s.owner(40)));
+             x.msg(10, "/find @changed_test");
+             CHECK(text(x.api.last_message(10), "text").find("ID 40") != std::string::npos);
+             x.cb(10, "manual");
+             const auto calls = x.api.calls.size();
              x.msg(10, "@changed_test");
-             CHECK(n(x.s.flow(10), "target") == 40);
+             CHECK(text(x.s.flow(10), "step") == "manual_target");
+             CHECK(n(x.s.flow(10), "target") == 0);
+             CHECK(text(x.api.last_message(10), "text").find("Глобальный поиск") != std::string::npos);
+             CHECK(std::none_of(x.api.calls.begin() + calls, x.api.calls.end(), [](const auto& call)
+             {
+                 return call.first == "getChatMember" && n(call.second, "user_id") == 40;
+             }));
          });
     // Штатный выбор Telegram привязан к редакции диалога и не подменяет подтверждение документов.
     test("manual_native_user_picker",
@@ -2037,6 +2046,69 @@ int main()
              x.press(10, "ЕГРН предъявлена лично");
              x.press(10, "Подтверждаю собственника");
              CHECK(x.s.eligible(40));
+         });
+    // Незнакомого боту человека можно подтвердить по штатному выбору, но не по произвольному ID.
+    test("manual_picker_unknown_account",
+         []
+         {
+             Scenario x;
+             x.api.inaccessible_accounts.insert(71);
+             x.msg(10, "/start");
+             x.cb(10, "manual");
+             x.msg(10, "71");
+             CHECK(text(x.s.flow(10), "step") == "manual_target");
+             CHECK(!exists(x.s.owner(71)));
+             x.press(10, "Выбрать пользователя");
+             const auto request = n(x.s.flow(10), "request_id");
+             const auto mid = x.api.next_message++;
+             O msg{{"message_id", mid}, {"chat", O{{"id", 10}, {"type", "private"}}},
+                   {"from", x.api.account(10)},
+                   {"users_shared", O{{"request_id", request}, {"users", A{O{{"user_id", 71},
+                       {"first_name", "Сосед"}, {"username", "neighbor_71"}}}}}}};
+             x.api.messages[10][mid] = msg;
+             x.bot.dispatch(O{{"message", msg}});
+             CHECK(text(x.s.flow(10), "step") == "manual_house");
+             CHECK(b(x.s.flow(10), "picked"));
+             CHECK(text(x.s.user(71), "name").empty());
+             CHECK(!exists(get(x.s.user(71), "consent_at")));
+             CHECK(text(x.api.last_message(10), "text").find("Сосед") != std::string::npos);
+             x.press(10, "Дом 1");
+             x.msg(10, "137");
+             x.press(10, "ЕГРН предъявлена лично");
+             CHECK(text(x.api.last_message(10), "text").find("Сосед") != std::string::npos);
+             CHECK(!exists(x.s.owner(71)));
+             x.press(10, "Подтверждаю собственника");
+             CHECK(x.s.eligible(71));
+             CHECK(!b(x.s.user(71), "started"));
+             CHECK(n(x.s.user(71), "present") == -1);
+             CHECK(text(x.s.user(71), "name") == "Сосед");
+             CHECK(x.api.count("sendMessage", 71) == 0);
+             x.api.inaccessible_accounts.erase(71);
+             x.join(71);
+             CHECK(x.api.called("approveChatJoinRequest", 71));
+         });
+    // Диагностика остаётся частью текущего шага, не создаёт отдельной истории и не меняет кнопки.
+    test("manual_inline_feedback",
+         []
+         {
+             Scenario x;
+             x.msg(10, "/start");
+             x.cb(10, "manual");
+             const auto mid = n(x.api.last_message(10), "message_id");
+             const auto picker = x.api.last_button(10, "Выбрать пользователя");
+             x.msg(10, "@unknown_test");
+             CHECK(x.api.messages[10].size() == 1);
+             CHECK(n(x.api.last_message(10), "message_id") == mid);
+             CHECK(x.api.last_button(10, "Выбрать пользователя") == picker);
+             CHECK(text(x.api.last_message(10), "text").find("Глобальный поиск") != std::string::npos);
+             x.msg(10, "не ID");
+             auto body = text(x.api.last_message(10), "text");
+             CHECK(body.find("Глобальный поиск") == std::string::npos);
+             CHECK(body.find("Ошибка:") != std::string::npos);
+             CHECK(x.api.messages[10].size() == 1);
+             x.press(10, "Выбрать пользователя");
+             CHECK(text(x.s.flow(10), "step") == "manual_pick");
+             CHECK(x.api.messages[10].size() == 1);
          });
     // Пользовательские имена не интерпретируются как разметка; ссылки привязаны к ID, а не к псевдониму.
     test("profile_links_in_owner_registry",

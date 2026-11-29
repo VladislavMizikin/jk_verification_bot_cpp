@@ -42,7 +42,7 @@ class Bot
     {
         Id user{}, message{}, callback_message{};
         std::string first_name;
-        J account;
+        J account, active_message;
         bool navigation_view{};
     } screen_;
 
@@ -61,6 +61,10 @@ class Bot
         Id message{};
         std::string route, revision, fingerprint;
         std::vector<std::string> history;
+        // Только в памяти: исходное содержимое активного экрана для диагностики ввода
+        // и выбранный через Telegram аккаунт до согласия проверяемого.
+        O content;
+        J picked_account;
     };
 
     /// @brief Экран и история навигации в памяти; допуском владеет Store.
@@ -82,7 +86,7 @@ class Bot
     /// @brief Повторить ограниченное число ранее неудачных удалений без хранения текста сообщений.
     void cleanup_messages();
 
-    /// @brief Заменить временную диагностику без уничтожения действующего шага диалога.
+    /// @brief Показать ошибку на активном экране, сохранив черновик и доступные кнопки.
     void feedback(Id uid, std::string text);
 
     /// @brief Удалить утратившие назначение сообщения с индивидуальными ссылками (ограниченная пачка).
@@ -109,11 +113,22 @@ class Bot
     /// @brief Проверить действующее основание и актуальное членство собственника перед изменением рекомендаций.
     void require_sponsor(Id uid);
 
-    /// @brief Разрешить числовой ID или известный username; имя подтверждается актуальным ответом Telegram.
+    /// @brief Разрешить числовой ID для ручной проверки; глобальный поиск имени через Bot API недоступен.
     Id manual_target(std::string_view value);
 
-    /// @brief Проверить доступность выбранного аккаунта для ручной верификации.
-    J manual_user(Id uid);
+    /// @brief Поиск по имени только в локальном административном реестре с актуальной проверкой.
+    Id registry_target(std::string_view value);
+
+    /**
+     * @brief Проверить аккаунт для ручной верификации.
+     * @param picked ID получен из актуального users_shared с фильтром user_is_bot=false.
+     * При штатном выборе отсутствие доступа к аккаунту через Bot API не отменяет выбор;
+     * числовой ввод без подтверждения Telegram такого исключения не имеет.
+     */
+    J manual_user(Id uid, bool picked = false);
+
+    /// @brief Дополнить недоступное через API представление выбранным в Telegram профилем из памяти.
+    J manual_account(Id actor, Id target, bool picked);
 
     /// @brief Определить административную роль по конфигурации, делегированию и текущим правам Telegram.
     std::string role(Id uid);
@@ -164,7 +179,7 @@ class Bot
     void app_detail(Id uid, Id target);
 
     /// @brief Сохранить очередной шаг ручной проверки и сформировать кнопки с новой меткой черновика.
-    void manual_prompt(Id actor, O state, std::string_view step);
+    void manual_prompt(Id actor, O state, std::string_view step, std::string_view error = {});
 
     /// @brief Обработать переход ручной проверки, повторно проверив полномочия и метку шага.
     void manual_callback(Id actor, const std::vector<std::string>& args);
