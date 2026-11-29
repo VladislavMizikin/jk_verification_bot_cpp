@@ -5,6 +5,7 @@
 /config.json
 /data*/
 /participants*.json
+/participants*.csv
 *.sqlite3*
 
 /CMakeUserPresets.json
