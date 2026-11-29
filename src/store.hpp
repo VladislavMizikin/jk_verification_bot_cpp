@@ -169,11 +169,20 @@ public:
      * @param apartment Проверенный номер квартиры.
      * @param method personal либо online.
      * @param doc_date Дата выписки ГГГГ-ММ-ДД, обязательна для online.
+     * @param require_limit Требовать ранее установленное число собственников для квартиры.
      * @note Вызывающий код подтверждает личность, документы и согласие пользователя;
      * метод не проверяет подлинность ЕГРН. Просроченные рекомендации не восстанавливаются.
      */
     void verify(Id actor, Id uid, std::string_view house, std::string_view apartment, std::string_view method,
-                std::string_view doc_date = {});
+                std::string_view doc_date = {}, bool require_limit = false);
+
+    /// @brief Сколько неотозванных записей собственности относится к квартире, исключая указанный ID.
+    /// Истечение срока верификации и выход из группы сами по себе не подтверждают утрату собственности.
+    Id apartment_owner_count(std::string_view house, std::string_view apartment, Id exclude = 0);
+    /// @brief Установленное администратором число собственников; 0 — ещё не установлено.
+    Id apartment_owner_limit(std::string_view house, std::string_view apartment);
+    /// @brief Зафиксировать число собственников по проверенным документам; ниже занятого числа не допускается.
+    void set_apartment_owner_limit(Id actor, std::string_view house, std::string_view apartment, Id limit);
 
     /// @brief Отклонить ожидающую заявку и зарегистрировать решение проверяющего.
     void reject(Id actor, Id uid);
@@ -281,6 +290,12 @@ public:
     J directory_card(Id uid);
     /// @brief До 11 совпадений для поиска по разрешённому имени или адресу, без телефонов.
     A directory_search(std::string_view house, std::string_view apartment, std::string_view name);
+    /// @brief Страница из 10 карточек и одна дополнительная для признака следующей страницы.
+    /// Пустой фильтр предназначен для явного просмотра «Все жители»; только разрешённые поля, без телефонов.
+    A directory_page(std::string_view house, std::string_view apartment, std::string_view name, Id page);
+    /// @brief Сбросить разрешения на адрес при прекращении или изменении собственной верификации.
+    /// Возвращает ID затронутых профилей для очистки экранов.
+    A clear_stale_profile_addresses();
     /// @brief Кандидаты на поздравление по дню и месяцу; не выдаёт телефоны и адреса.
     A birthday_candidates(std::string_view month_day, std::string_view day);
     /// @brief Зафиксировать единственную попытку поздравления до сетевой отправки, с защитой от отката даты.

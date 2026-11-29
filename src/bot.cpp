@@ -29,22 +29,6 @@ Id uid_value(std::string_view v)
     return integer(v, 1, (Id(1) << 52) - 1);
 }
 
-/// @brief Нормализовать и проверить номер квартиры до записи в реестр.
-std::string apartment(std::string a)
-{
-    a = trim(a);
-    // Разрешены только номер и буквенный индекс квартиры, не произвольные персональные данные.
-    static const std::string letters =
-        "(?:[A-Za-z]|А|Б|В|Г|Д|Е|Ё|Ж|З|И|Й|К|Л|М|Н|О|П|Р|С|Т|У|Ф|Х|Ц|Ч|Ш|Щ|Ъ|Ы|Ь|Э|Ю|Я|а|б|в|г|д|е|ё|ж|з|и|й|"
-        "к|л|м|н|о|п|р|с|т|у|ф|х|ц|ч|ш|щ|ъ|ы|ь|э|ю|я)";
-    static const std::regex pattern("[0-9]{1,5}" + letters + "?(?:[-/][0-9]{1,4}" + letters + "?)?");
-    if (!std::regex_match(a, pattern))
-    {
-        throw RuleError("Введите номер квартиры, например 137 или 137А.");
-    }
-    return a;
-}
-
 std::string cat_name(std::string_view c)
 {
     auto p = categories.if_contains(c);
@@ -874,6 +858,7 @@ void Bot::menu(Id uid)
     }
     s_.flow(uid, O{});
     navigation_[uid].picked_account = {};
+    navigation_[uid].directory_name.clear();
     s_.expire();
     auto o = s_.active_owner(uid), r = s_.valid_rec(uid), a = s_.application(uid);
     A rows;
@@ -1168,7 +1153,7 @@ void Bot::admin_menu(Id uid)
     send(uid, "Администрирование. /help — все команды.",
          {row(button("Заявки", "apps")), row(button("Ручная верификация", "manual")),
           row(button("Собственники", "owners")), row(button("Рекомендации", "registryrecs")),
-          row(button("Состояние", "status")), row(button("Главное меню", "menu"))});
+          row(button("Все жители", "residents:0")), row(button("Состояние", "status")), row(button("Главное меню", "menu"))});
 }
 
 void Bot::render_view(Id uid, const std::string& route)
@@ -1206,6 +1191,17 @@ void Bot::render_view(Id uid, const std::string& route)
         {
             app_detail(uid, uid_value(route.substr(4)));
         }
+        else if (route.starts_with("residents:"))
+        {
+            admin_residents(uid, integer(route.substr(10), 0, 100000));
+        }
+        else if (route.starts_with("resident:"))
+        {
+            screen_.private_data = true;
+            require(uid);
+            s_.flow(uid, O{});
+            command(uid, {"/find", route.substr(9)});
+        }
         else if (route == "apps" || route == "owners" || route == "registryrecs" || route == "status")
         {
             command(uid, {route == "registryrecs" ? "/recs" : "/" + route});
@@ -1231,7 +1227,7 @@ void Bot::open_view(Id uid, std::string route)
     {
         nav.history.clear();
     }
-    else if (route != nav.route)
+    else if (route != nav.route && !(route.starts_with("residents:") && nav.route.starts_with("residents:")))
     {
         // Сохраняем только маршрут, а не копию данных или кнопок.
         nav.history.push_back(nav.route.empty() ? "menu" : nav.route);
@@ -1494,7 +1490,7 @@ void Bot::verify_prompt(Id actor, Id target, std::string h, std::string a, std::
     const bool picked = manual && n(previous, "target") == target && b(previous, "picked");
     const auto account = manual_account(actor, target, picked);
     house(h);
-    a = apartment(a);
+    a = cfg_.checked_apartment(h, a);
     if (method != "personal" && method != "online")
     {
         throw RuleError("Способ: personal или online.");
@@ -1519,7 +1515,13 @@ void Bot::verify_prompt(Id actor, Id target, std::string h, std::string a, std::
                      {"manual", manual},
                      {"picked", picked},
                      {"nonce", nonce}});
-    A rows{row(button("Подтверждаю собственника", "verifyok:" + nonce))};
+    const auto limit = s_.apartment_owner_limit(h, a);
+    const auto used = s_.apartment_owner_count(h, a, target);
+    A rows;
+    if ((limit && used < limit) || (!limit && !cfg_.has_apartments(h)))
+        rows.push_back(row(button("Подтверждаю собственника", "verifyok:" + nonce)));
+    rows.push_back(row(button(limit ? "Изменить число собственников" : "Указать число собственников",
+                              "verify_limit:" + nonce)));
     if (manual)
     {
         rows.push_back(row(button("Назад", "manual_back:" + nonce)));
@@ -1541,6 +1543,11 @@ void Bot::verify_prompt(Id actor, Id target, std::string h, std::string a, std::
     display.body += name + " (ID " + idstr(target) + ")";
     display.body += "\n" + house(h) + ", кв. " + a + "\n" + method_name(method) +
         (date.empty() ? "" : "\nДата выписки: " + date);
+    display.body += "\nСобственников в реестре (без выбранного): " + idstr(used) +
+        "\nЧисло собственников по документам: " + (limit ? idstr(limit) : "не задано");
+    if (!cfg_.has_apartments(h)) display.body += "\nСправочник квартир корпуса пока не заполнен.";
+    if (limit && used >= limit) display.body += "\nЛимит достигнут. Проверьте документы и записи собственников.";
+    if (!limit && cfg_.has_apartments(h)) display.body += "\nУкажите число собственников по проверенным документам.";
     send(actor, std::move(display), rows);
 }
 
@@ -1616,7 +1623,7 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
              "[страница] — собственники\n/recs [страница] — рекомендации\n/delegate ID, /undelegate ID "
              "— полномочия\n/link — приглашение с заявкой\n/begin ДНИ — первичная проверка\n/extend ДНИ "
              "— продлить общий срок\n/grace ID ДНИ — отсрочка\n/preview, /candidates СТР, /arm КОД, "
-             "/pause\n/block ID, /unblock ID\n/set КЛЮЧ ЧИСЛО — сроки\n/status — состояние");
+             "/pause\n/block ID, /unblock ID\n/set КЛЮЧ ЧИСЛО — сроки\n/ownerlimit ДОМ КВАРТИРА ЧИСЛО — лимит собственников\n/status — состояние");
         return;
     }
     if (cmd == "/verify")
@@ -1631,6 +1638,18 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
             throw RuleError("Неверный формат даты или способа проверки.");
         }
         verify_prompt(uid, manual_target(args[1]), args[2], args[3], args[4], args.size() == 6 ? args[5] : "");
+        return;
+    }
+    if (cmd == "/ownerlimit")
+    {
+        require(uid);
+        require_size(args, 4);
+        const auto apartment = cfg_.checked_apartment(args[1], args[2]);
+        const auto limit = integer(args[3], 1, 100000);
+        s_.set_apartment_owner_limit(uid, args[1], apartment, limit);
+        s_.flow(uid, O{});
+        send(uid, house(args[1]) + ", кв. " + apartment + "\nЧисло собственников по документам: " + idstr(limit),
+             {row(button("Администрирование", "admin")), row(button("Главное меню", "menu"))});
         return;
     }
     if (cmd == "/apps")
@@ -1709,6 +1728,16 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
         if (exists(o))
         {
             msg += "\n" + place(o) + "; до " + date_text(n(o, "expires"));
+            const auto h = text(o, "house");
+            try
+            {
+                const auto apartment = cfg_.checked_apartment(h, text(o, "apartment"));
+                if (const auto floor = cfg_.apartment_floor(h, apartment)) msg += "\nЭтаж: " + idstr(*floor);
+                const auto limit = s_.apartment_owner_limit(h, apartment);
+                msg += "\nСобственников квартиры (неотозванные записи): " + idstr(s_.apartment_owner_count(h, apartment)) +
+                    " из " + (limit ? idstr(limit) : "не задано");
+            }
+            catch (const RuleError&) { msg += "\nАдрес требует сверки со справочником."; }
         }
         for (const auto& r : s_.all("SELECT * FROM recommendations WHERE (sponsor=? OR candidate=?) AND "
                                     "status IN ('active','claimed','open') LIMIT 40",
@@ -1725,19 +1754,7 @@ void Bot::command(Id uid, const std::vector<std::string>& args)
     }
     if (cmd == "/status")
     {
-        require(uid);
-        auto actual = num(api_.call("getChatMemberCount", {{"chat_id", cfg_.group}}));
-        auto total = n(s_.one("SELECT COUNT(*) AS cnt FROM users WHERE present=1"), "cnt");
-        auto eligible = Id(0);
-        for (const auto& u : s_.all("SELECT id FROM users WHERE present=1"))
-        {
-            eligible += s_.eligible(n(u, "id"));
-        }
-        send(uid, "Участников Telegram: " + idstr(actual) + "\nВ реестре: " + idstr(total) +
-                  "\nПодтверждены: " + idstr(eligible) +
-                  "\nИмпорт: " + date_text(s_.number("snapshot_at")) +
-                  "\nСрок первичной проверки: " + date_text(s_.number("primary_end")) +
-                  "\nАвтоисключение: " + (s_.number("enforce") ? "включено" : "выключено"));
+        admin_status(uid);
         return;
     }
     // Остальные команды относятся исключительно к владельцу, а не делегированному администратору.
@@ -1991,6 +2008,13 @@ void Bot::callback(Id uid, std::string_view data)
         previous_view(uid, a[1]);
         return;
     }
+    if (cmd == "residents" || cmd == "resident")
+    {
+        require(uid);
+        require_size(a, 2);
+        open_view(uid, cmd + ":" + idstr(cmd == "residents" ? integer(a[1], 0, 100000) : uid_value(a[1])));
+        return;
+    }
     if (cmd == "menu" || cmd == "mydata" || cmd == "myrecs" || cmd == "incoming" ||
         cmd == "admin" || cmd == "apps" || cmd == "owners" || cmd == "registryrecs" ||
         cmd == "status" || cmd == "rec" || cmd == "app")
@@ -2034,7 +2058,7 @@ void Bot::callback(Id uid, std::string_view data)
         {
             throw RuleError("Начните подачу заявки заново.");
         }
-        s_.apply(uid, text(f, "house"), text(f, "apartment"), a[1]);
+        s_.apply(uid, text(f, "house"), cfg_.checked_apartment(text(f, "house"), text(f, "apartment")), a[1]);
         s_.flow(uid, O{});
         send(uid,
              "Заявка принята. " +
@@ -2312,6 +2336,7 @@ void Bot::callback(Id uid, std::string_view data)
     if (cmd == "sale")
     {
         s_.revoke_owner(uid, uid);
+        for (const auto& p : s_.clear_stale_profile_addresses()) invalidate_directory(n(p, "user_id"));
         notify(cfg_.owner, "Собственник " + label(uid) + " сообщил об утрате собственности.");
         menu(uid);
         return;
@@ -2358,6 +2383,29 @@ void Bot::callback(Id uid, std::string_view data)
         }
         return;
     }
+    if (cmd == "verify_limit" || cmd == "verify_limit_back")
+    {
+        require(uid);
+        require_size(a, 2);
+        if (text(f, "nonce") != a[1] ||
+            (cmd == "verify_limit" ? step != "verify_confirm" : step != "verify_owner_limit"))
+            throw RuleError("Кнопка устарела. Повторите проверку.");
+        if (cmd == "verify_limit_back")
+            verify_prompt(uid, n(f, "target"), text(f, "house"), text(f, "apartment"),
+                          text(f, "method"), text(f, "date"), n(f, "revision"), b(f, "manual"));
+        else
+        {
+            auto next = f.as_object();
+            next["step"] = "verify_owner_limit";
+            next["nonce"] = random_hex(8);
+            s_.flow(uid, next);
+            send(uid, place(f) + "\nУкажите общее число собственников по проверенным документам. "
+                 "Оно будет сохранено для квартиры, независимо от последующего подтверждения аккаунта. "
+                 "Учитывайте и тех, кто не вступает в чат.",
+                 {row(button("Назад", "verify_limit_back:" + text(next, "nonce"))), row(button("Отмена", "admin"))});
+        }
+        return;
+    }
     if (cmd == "verifyok")
     {
         require(uid);
@@ -2377,7 +2425,11 @@ void Bot::callback(Id uid, std::string_view data)
             }
         }
         auto account = manual_account(uid, target, b(f, "manual") && b(f, "picked"));
-        s_.verify(uid, target, text(f, "house"), text(f, "apartment"), text(f, "method"), text(f, "date"));
+        const auto h = text(f, "house");
+        const auto apartment = cfg_.checked_apartment(h, text(f, "apartment"));
+        for (const auto& p : s_.clear_stale_profile_addresses()) invalidate_directory(n(p, "user_id"));
+        s_.verify(uid, target, h, apartment, text(f, "method"), text(f, "date"), cfg_.has_apartments(h));
+        for (const auto& p : s_.clear_stale_profile_addresses()) invalidate_directory(n(p, "user_id"));
         s_.observe(account);
         navigation_[uid].picked_account = {};
         s_.flow(uid, O{});
@@ -2438,10 +2490,12 @@ void Bot::callback(Id uid, std::string_view data)
         if (action == "/revokeowner")
         {
             s_.revoke_owner(uid, target);
+            for (const auto& p : s_.clear_stale_profile_addresses()) invalidate_directory(n(p, "user_id"));
         }
         else if (action == "/block" || action == "/unblock")
         {
             s_.block(uid, target, action == "/block");
+            for (const auto& p : s_.clear_stale_profile_addresses()) invalidate_directory(n(p, "user_id"));
         }
         else
         {
@@ -2611,7 +2665,7 @@ void Bot::message(const J& m)
         s_.flow(uid,
                 O{{"step", "method"},
                   {"house", text(f, "house")},
-                  {"apartment", apartment(msg)}});
+                  {"apartment", cfg_.checked_apartment(text(f, "house"), msg)}});
         send(uid, "Как вы предъявите ЕГРН?",
              {row(button("Лично владельцу", "method:personal")),
               row(button("Электронная / скан-копия владельцу", "method:online")),
@@ -2621,6 +2675,23 @@ void Bot::message(const J& m)
     if (step == "reason")
     {
         pledge(uid, n(f, "rid"), "other", msg);
+        return;
+    }
+    if (step == "verify_owner_limit")
+    {
+        require(uid);
+        const auto h = text(f, "house");
+        const auto apartment = cfg_.checked_apartment(h, text(f, "apartment"));
+        if (n(f, "revision"))
+        {
+            auto app = s_.application(n(f, "target"));
+            if (text(app, "status") != "pending" || n(app, "revision") != n(f, "revision"))
+                throw RuleError("Заявка изменилась. Рассмотрите её повторно.");
+        }
+        if (text(f, "method") == "online") document_date(text(f, "date"), s_.time());
+        s_.set_apartment_owner_limit(uid, h, apartment, integer(msg, 1, 100000));
+        verify_prompt(uid, n(f, "target"), h, apartment, text(f, "method"), text(f, "date"),
+                      n(f, "revision"), b(f, "manual"));
         return;
     }
     if (step == "verify_confirm" && b(f, "manual"))
@@ -2653,7 +2724,7 @@ void Bot::message(const J& m)
         }
         else if (step == "manual_apartment")
         {
-            state["apartment"] = apartment(msg);
+            state["apartment"] = cfg_.checked_apartment(text(f, "house"), msg);
             manual_prompt(uid, state, "manual_method");
         }
         else if (step == "manual_date")
@@ -3227,7 +3298,10 @@ void Bot::tick()
     s_.expire();
     // Истечение добровольного согласия не должно зависеть от доступности Telegram.
     if (s_.time() >= s_.number("last_poll_at"))
+    {
         for (const auto& p : s_.expire_profiles()) invalidate_directory(n(p, "user_id"));
+        for (const auto& p : s_.clear_stale_profile_addresses()) invalidate_directory(n(p, "user_id"));
+    }
     cleanup_invites();
     cleanup_messages();
     check_poll_gap();

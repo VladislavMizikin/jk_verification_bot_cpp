@@ -347,13 +347,18 @@ struct FakeApi : Api
 };
 
 /// @brief Создать конфигурацию из вымышленных идентификаторов и одного дома.
-Config test_config(bool profiles = false)
+Config test_config(bool profiles = false, bool catalog = false)
 {
     Config c;
     c.group = -100123;
     c.owner = 10;
     c.houses = {{"1", "Дом 1"}};
     c.neighbor_features_test_only = profiles;
+    if (catalog)
+    {
+        c.apartment_counts["1"] = 3;
+        c.apartments["1"] = {{"2", 1}, {"10", 1}, {"137", 2}};
+    }
     return c;
 }
 
@@ -371,8 +376,8 @@ struct Scenario
     FakeApi api;
     Bot bot;
 
-    explicit Scenario(bool profiles = false)
-        : bot(test_config(profiles), api, s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}})
+    explicit Scenario(bool profiles = false, bool catalog = false)
+        : bot(test_config(profiles, catalog), api, s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}})
     {
         bot.validate_group();
         bot.import_ids("10\n20\n30\n40\n50\n");
@@ -2189,22 +2194,22 @@ int main()
              x.open_profile(40);
              x.edit_profile(40, "Указать ФИО", "Тестов Ёж");
              x.edit_profile(40, "Указать телефон", "+12025550100");
-             x.publish_profile(40, "Разрешить показ: ФИО");
+             x.publish_profile(40, "Разрешить показывать: ФИО");
              CHECK(text(x.s.directory_card(40), "name") == "Тестов Ёж");
              CHECK(text(x.s.directory_card(40), "phone").empty());
              CHECK(x.s.directory_search("", "", "ТЕСТОВ ёж").size() == 1);
              CHECK(x.s.directory_search("1", "137", "").empty());
-             x.publish_profile(40, "Разрешить показ: адрес из основания допуска");
+             x.publish_profile(40, "Разрешить показывать: адрес");
              CHECK(x.s.directory_search("1", "137", "").size() == 1);
-             x.publish_profile(40, "Разрешить показ: телефон");
+             x.publish_profile(40, "Разрешить показывать: телефон");
              CHECK(text(x.s.directory_card(40), "phone") == "+12025550100");
              CHECK(!exists(get(x.s.directory_search("1", "137", "").front(), "phone")));
              x.edit_profile(40, "Указать телефон", "+12025550101");
              CHECK(text(x.s.directory_card(40), "phone").empty());
-             x.press(40, "Скрыть ФИО");
+             x.press(40, "Запретить показывать: ФИО");
              CHECK(x.s.directory_search("", "", "тестов").empty());
              CHECK(text(x.s.directory_card(40), "name").empty());
-             x.press(40, "Скрыть адрес из основания допуска");
+             x.press(40, "Запретить показывать: адрес");
              CHECK(!exists(x.s.directory_card(40)));
          });
     // Приём Contact не принимает чужой номер; ошибочный ввод не создаёт второе сообщение.
@@ -2244,8 +2249,8 @@ int main()
              x.open_profile(40);
              x.edit_profile(40, "Указать ФИО", "Тестов Иван");
              x.edit_profile(40, "Указать телефон", "+12025550100");
-             x.publish_profile(40, "Разрешить показ: ФИО");
-             x.publish_profile(40, "Разрешить показ: телефон");
+             x.publish_profile(40, "Разрешить показывать: ФИО");
+             x.publish_profile(40, "Разрешить показывать: телефон");
              x.event(40, "left");
              CHECK(exists(x.s.directory_card(40)));
              x.verify(50);
@@ -2279,8 +2284,8 @@ int main()
              x.open_profile(40);
              x.edit_profile(40, "Указать ФИО", "Тестов Иван");
              x.edit_profile(40, "Указать телефон", "+12025550100");
-             x.publish_profile(40, "Разрешить показ: ФИО");
-             x.publish_profile(40, "Разрешить показ: телефон");
+             x.publish_profile(40, "Разрешить показывать: ФИО");
+             x.publish_profile(40, "Разрешить показывать: телефон");
              x.verify(50);
              x.msg(50, "/directory");
              x.press(50, "Поиск по имени");
@@ -2299,7 +2304,7 @@ int main()
              Scenario x(true);
              x.open_profile(40);
              x.edit_profile(40, "Указать ФИО", "Тестов Иван");
-             x.publish_profile(40, "Разрешить показ: ФИО");
+             x.publish_profile(40, "Разрешить показывать: ФИО");
              x.verify(50);
              x.msg(50, "/directory");
              x.press(50, "Поиск по имени");
@@ -2327,7 +2332,7 @@ int main()
              Scenario x(true);
              x.open_profile(40);
              x.edit_profile(40, "Указать ФИО", "Тестов Иван");
-             x.publish_profile(40, "Разрешить показ: ФИО");
+             x.publish_profile(40, "Разрешить показывать: ФИО");
              const auto expires = n(x.s.profile(40), "expires");
              x.event(40, "left");
              CHECK(exists(x.s.profile(40)));
@@ -2499,7 +2504,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
              for (int i = 0; i < 2; ++i)
              {
                  Store s(file, test_time);
-                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 3);
+                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 4);
                  CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM neighbor_profiles"), "cnt") == 0);
                  CHECK(s.eligible(1));
                  CHECK(s.eligible(2));
@@ -2561,13 +2566,14 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
                  CHECK(s.claim(2, invite.second) == rid);
                  s.accept(2, rid);
                  s.confirm(1, rid);
+                 s.execute("DROP TABLE apartment_owner_limits");
                  s.execute("DROP VIEW neighbor_directory");
                  s.execute("DROP TABLE neighbor_profiles");
                  s.execute("PRAGMA user_version=2");
              }
              {
                  Store s(file, [=] { return t; });
-                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 3);
+                 CHECK(n(s.one("PRAGMA user_version"), "user_version") == 4);
                  CHECK(s.eligible(1) && s.eligible(2));
                  CHECK(text(s.rec(rid), "status") == "active");
                  CHECK(n(s.one("SELECT COUNT(*) AS cnt FROM neighbor_profiles"), "cnt") == 0);
@@ -2575,6 +2581,217 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
                  CHECK(s.all("PRAGMA foreign_key_check").empty());
              }
          });
+    // Справочник не выводит номера из количества и запрещает частично заполненный корпус.
+    test("apartment_catalog_config", []
+    {
+        const auto dir = std::filesystem::temp_directory_path() / ("jk_catalog_" + random_hex(6));
+        std::filesystem::create_directories(dir);
+        struct Clean { std::filesystem::path p; ~Clean() { std::error_code ec; std::filesystem::remove_all(p, ec); } } clean{dir};
+        const auto path = dir / "config.json";
+        auto load = [&](J catalog, J count)
+        {
+            std::ofstream file(path, std::ios::binary);
+            file << json::serialize(O{{"group_id", 0}, {"owner_id", 0}, {"houses", O{{"1", "Корпус 1"}}},
+                                      {"apartments", catalog}, {"apartment_counts", count}});
+            file.close();
+            return load_config(path);
+        };
+        const O counts{{"1", 3}};
+        auto draft = load(O{{"1", O{{"1", A{}}, {"2", A{}}}}}, counts);
+        CHECK(!draft.has_apartments("1"));
+        CHECK(draft.checked_apartment("1", "123") == "123");
+        rejected([&] { draft.checked_apartment("1", "0"); });
+        auto cfg = load(O{{"1", O{{"1", A{2, 10}}, {"2", A{137}}}}}, counts);
+        CHECK(cfg.has_apartments("1"));
+        CHECK(cfg.apartment_floor("1", "137") == 2);
+        CHECK(cfg.checked_apartment("1", "002") == "2");
+        rejected([&] { cfg.checked_apartment("1", "3"); });
+        rejected([&] { cfg.checked_apartment("2", "2"); });
+        rejected([&] { load(O{{"1", O{{"1", A{2, 10}}}}}, counts); });
+        rejected([&] { load(O{{"1", O{{"1", A{2, 10}}, {"2", A{2}}}}}, counts); });
+        rejected([&] { load(O{{"1", O{{"1", A{0, 2, 10}}}}}, counts); });
+        rejected([&] { load(O{{"2", O{{"1", A{2, 10, 137}}}}}, counts); });
+    });
+    // Лимит относится к собственникам квартиры, а не к аккаунтам в группе или рекомендациям.
+    test("apartment_owner_limit_transaction", []
+    {
+        Registry x;
+        x.s.set_apartment_owner_limit(99, "1", "137", 2);
+        x.reg(2);
+        x.s.verify(99, 2, "1", "137", "personal", "", true);
+        CHECK(x.s.apartment_owner_count("1", "137") == 2);
+        x.s.verify(99, 2, "1", "137", "personal", "", true); // Повторная проверка того же человека.
+        x.s.membership(2, false, "left");
+        x.s.execute("UPDATE owners SET expires=? WHERE user_id=2", {x.t-1});
+        rejected([&] { x.s.verify(99, 3, "1", "137", "personal", "", true); });
+        CHECK(!exists(x.s.owner(3)));
+        rejected([&] { x.s.set_apartment_owner_limit(99, "1", "137", 1); });
+        CHECK(x.s.apartment_owner_limit("1", "137") == 2);
+        x.s.revoke_owner(99, 2);
+        x.s.verify(99, 3, "1", "137", "personal", "", true);
+        CHECK(x.s.eligible(3));
+        rejected([&] { x.s.verify(99, 4, "1", "2", "personal", "", true); });
+        CHECK(!exists(x.s.owner(4)));
+        x.s.verify(99, 4, "1", "2", "personal"); // Прежний режим без каталога.
+        CHECK(x.s.eligible(4));
+        x.s.execute("UPDATE owners SET apartment='00137' WHERE user_id=1");
+        CHECK(x.s.apartment_owner_count("1", "137") == 2);
+    });
+    test("owner_limit_in_verification_and_catalog", []
+    {
+        Scenario x(false, true);
+        x.msg(10, "/verify 40 1 3 personal");
+        CHECK(!exists(x.s.owner(40)));
+        x.msg(10, "/verify 40 1 2 personal");
+        CHECK(!exists(x.api.find_button(10, "Подтверждаю собственника")));
+        x.cb(10, "verifyok:" + text(x.s.flow(10), "nonce"));
+        CHECK(!exists(x.s.owner(40)));
+        x.press(10, "Указать число собственников");
+        x.msg(10, "0");
+        CHECK(x.s.apartment_owner_limit("1", "2") == 0);
+        x.msg(10, "1");
+        CHECK(x.s.apartment_owner_limit("1", "2") == 1);
+        CHECK(!exists(x.s.owner(40)));
+        x.press(10, "Подтверждаю собственника");
+        CHECK(x.s.eligible(40));
+        x.msg(10, "/verify 50 1 2 personal");
+        CHECK(!exists(x.api.find_button(10, "Подтверждаю собственника")));
+        x.press(10, "Изменить число собственников");
+        x.msg(10, "2");
+        x.press(10, "Подтверждаю собственника");
+        CHECK(x.s.eligible(50));
+        x.msg(40, "/ownerlimit 1 2 3");
+        CHECK(x.s.apartment_owner_limit("1", "2") == 2);
+        x.msg(20, "/start");
+        x.press(20, "Я собственник, пройти проверку");
+        x.press(20, "Дом 1");
+        x.msg(20, "0");
+        CHECK(text(x.s.flow(20), "step") == "apartment");
+        x.msg(20, "999");
+        CHECK(text(x.s.flow(20), "step") == "apartment");
+        x.msg(20, "010");
+        CHECK(text(x.s.flow(20), "apartment") == "10");
+    });
+    // Адрес в списке только собственный; неоткрытый адрес не участвует даже в сортировке.
+    test("directory_all_pages_and_self_card", []
+    {
+        Scenario x(true);
+        x.s.verify(10, 40, "1", "2", "personal");
+        x.s.accept_profile(40);
+        x.s.set_profile_field(40, "name", "Моя карточка");
+        x.s.share_profile_field(40, "name", true);
+        x.s.share_profile_field(40, "address", true, "1", "2");
+        for (Id id=60; id<72; ++id)
+        {
+            const auto a = std::to_string(id-50);
+            x.s.verify(10, id, "1", a, "personal");
+            x.s.accept_profile(id);
+            x.s.set_profile_field(id, "name", "Сосед " + std::to_string(id));
+            x.s.share_profile_field(id, "name", true);
+            if (id != 60) x.s.share_profile_field(id, "address", true, "1", a);
+        }
+        const auto first = x.s.directory_page("", "", "", 0);
+        CHECK(n(first.front(), "user_id") == 40);
+        CHECK(n(first[1], "user_id") == 61);
+        CHECK(first.size() == 11);
+        const auto second = x.s.directory_page("", "", "", 1);
+        CHECK(n(second.back(), "user_id") == 60);
+        CHECK(text(second.back(), "house").empty());
+        CHECK(!exists(get(second.back(), "phone")));
+        x.msg(40, "/directory");
+        x.press(40, "Все жители");
+        x.press(40, "Моя карточка — Дом 1, кв. 2 (Вы)");
+        CHECK(text(x.api.last_message(40), "text").starts_with("Ваша контактная карточка"));
+        CHECK(!exists(x.api.find_button(40, "Открыть профиль Telegram")));
+        x.press(40, "Назад");
+        x.press(40, "Следующая страница");
+        CHECK(n(x.s.flow(40), "page") == 1);
+        x.press(40, "Сосед 60");
+        CHECK(exists(x.api.find_button(40, "Открыть профиль Telegram")));
+        x.press(40, "Назад");
+        CHECK(n(x.s.flow(40), "page") == 1);
+        // Потеря собственности исключает адрес немедленно, даже до очередного обслуживания.
+        x.s.revoke_owner(10, 61);
+        CHECK(text(x.s.directory_card(61), "house").empty());
+        CHECK(!x.s.clear_stale_profile_addresses().empty());
+        CHECK(!exists(get(x.s.profile(61), "share_address_at")));
+        x.event(40, "left");
+        CHECK(!n(x.s.user(40), "screen_message"));
+    });
+    test("admin_all_residents_and_coverage", []
+    {
+        Scenario x(false, true);
+        x.s.verify(10, 40, "1", "2", "personal");
+        x.s.verify(10, 50, "1", "10", "personal");
+        x.s.verify(10, 60, "1", "2", "personal");
+        x.s.membership(60, false, "left");
+        auto [rid, token] = x.s.new_invite(40, "relative");
+        x.s.claim(20, token);
+        x.s.accept(20, rid);
+        x.s.confirm(40, rid);
+        x.msg(10, "/status");
+        const auto status = text(x.api.last_message(10), "text");
+        CHECK(status.find("Собственники: 2") != status.npos);
+        CHECK(status.find("Допущены по рекомендации: 1") != status.npos);
+        CHECK(status.find("Не верифицированы: 1") != status.npos);
+        CHECK(status.find("Боты: 1") != status.npos);
+        CHECK(status.find("Собственники вне группы: 1") != status.npos);
+        CHECK(status.find("2 из 3 (66,7%)") != status.npos);
+        x.press(10, "Все жители");
+        auto rows = arr(get(get(x.api.last_message(10), "reply_markup"), "inline_keyboard"));
+        CHECK(text(arr(rows[0])[0], "callback_data") == "resident:40");
+        CHECK(text(arr(rows[1])[0], "callback_data") == "resident:60");
+        CHECK(text(arr(rows[2])[0], "callback_data") == "resident:50");
+        x.cb(10, "resident:40");
+        CHECK(text(x.api.last_message(10), "text").find("Этаж: 1") != std::string::npos);
+        x.press(10, "Назад");
+        CHECK(text(x.api.last_message(10), "text").starts_with("Все жители"));
+        x.msg(40, "/start");
+        x.cb(40, "residents:0");
+        CHECK(text(x.api.last_message(40), "text").find("Недостаточно полномочий") != std::string::npos);
+    });
+    // Возврат из административной карточки восстанавливает страницу; листание не засоряет стек навигации.
+    test("admin_residents_pagination", []
+    {
+        Scenario x;
+        for (Id id = 60; id < 73; ++id)
+            x.s.verify(10, id, "1", std::to_string(id - 59), "personal");
+        x.msg(10, "/status");
+        x.press(10, "Все жители");
+        x.press(10, "Следующая страница");
+        CHECK(text(x.api.last_message(10), "text").find("Страница 2 из 2") != std::string::npos);
+        x.cb(10, "resident:70");
+        x.press(10, "Назад");
+        CHECK(text(x.api.last_message(10), "text").find("Страница 2 из 2") != std::string::npos);
+        x.press(10, "Назад");
+        CHECK(text(x.api.last_message(10), "text").starts_with("Состояние группы"));
+    });
+    test("migration_v3_preserves_profile_and_owner", []
+    {
+        const auto dir = std::filesystem::temp_directory_path() / ("jk_migrate3_" + random_hex(6));
+        std::filesystem::create_directories(dir);
+        struct Clean { std::filesystem::path p; ~Clean() { std::error_code ec; std::filesystem::remove_all(p, ec); } } clean{dir};
+        const auto path = dir / "registry.sqlite3";
+        const auto t = test_time();
+        {
+            Store s(path, [=] { return t; });
+            s.verify(99, 1, "1", "137", "personal");
+            s.accept_profile(1);
+            s.set_profile_field(1, "name", "Тестов Иван");
+            s.share_profile_field(1, "name", true);
+            s.execute("DROP TABLE apartment_owner_limits");
+            s.execute("PRAGMA user_version=3");
+        }
+        {
+            Store s(path, [=] { return t; });
+            CHECK(n(s.one("PRAGMA user_version"), "user_version") == 4);
+            CHECK(s.eligible(1));
+            CHECK(text(s.directory_card(1), "name") == "Тестов Иван");
+            CHECK(s.apartment_owner_limit("1", "137") == 0);
+            CHECK(s.all("PRAGMA foreign_key_check").empty());
+            CHECK(text(s.one("PRAGMA integrity_check"), "integrity_check") == "ok");
+        }
+    });
     std::cout << "Passed: " << passed << ", failed: " << failed << '\n';
     return failed ? 1 : 0;
 }

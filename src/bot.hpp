@@ -65,6 +65,8 @@ class Bot
         // и выбранный через Telegram аккаунт до согласия проверяемого.
         O content;
         J picked_account;
+        // Строка поиска может содержать персональные данные, не сохраняем её в SQLite.
+        std::string directory_name;
         bool private_data{};
     };
 
@@ -172,8 +174,8 @@ class Bot
     void require_directory(Id uid);
     /// @brief Открыть поиск в контактной книге.
     void directory_menu(Id uid);
-    /// @brief Показать до десяти найденных карточек без телефонов и скрытых полей.
-    void directory_results(Id uid, std::string_view house, std::string_view apartment, std::string_view name);
+    /// @brief Показать страницу разрешённых карточек без телефонов и скрытых полей.
+    void directory_results(Id uid, std::string_view house, std::string_view apartment, std::string_view name, Id page = 0);
     /// @brief Показать только разрешённые поля одной карточки с повторной сетевой проверкой получателя.
     void directory_detail(Id uid, Id target);
     /// @brief Аннулировать активный экран справочника и поставить сообщение в существующую очередь очистки.
@@ -200,6 +202,10 @@ class Bot
 
     /// @brief Проверить административные полномочия и открыть меню управления.
     void admin_menu(Id uid);
+    /// @brief Показать постраничный список известных людей с действующим допуском или членством.
+    void admin_residents(Id uid, Id page);
+    /// @brief Показать раздельную статистику участников, квартир и контроля доступа.
+    void admin_status(Id uid);
 
     /// @brief Показать ожидающую заявку и действия проверяющего.
     void app_detail(Id uid, Id target);

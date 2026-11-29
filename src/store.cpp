@@ -150,7 +150,7 @@ Store::Store(const std::filesystem::path& file, std::function<Id()> clock) : clo
         // Последовательные миграции дополняют прежний реестр; основания допуска и журнал не пересоздаются.
         // secure_delete очищает освобождаемые ячейки, но не заменяет шифрование/WAL и регламент резервирования.
         auto v = n(one("PRAGMA user_version"), "user_version");
-        if (v < 0 || v > 3)
+        if (v < 0 || v > 4)
         {
             throw std::runtime_error("Неподдерживаемая версия базы.");
         }
@@ -193,6 +193,13 @@ CREATE VIEW neighbor_directory AS SELECT user_id,expires,
          (share_address_at IS NOT NULL AND house<>'' AND apartment<>'');
 PRAGMA user_version=3;
 )SQL", nullptr, nullptr, nullptr), db_);
+            }
+            if (v < 4)
+            {
+                // Число правообладателей известно только после просмотра документов; не выводим его из реестра.
+                execute("CREATE TABLE apartment_owner_limits(house TEXT NOT NULL,apartment TEXT NOT NULL,"
+                        "owner_limit INTEGER NOT NULL CHECK(owner_limit>0),PRIMARY KEY(house,apartment))");
+                execute("PRAGMA user_version=4");
             }
             tx.commit();
         }
@@ -473,8 +480,31 @@ void Store::apply(Id uid, std::string_view h, std::string_view a, std::string_vi
     tx.commit();
 }
 
+Id Store::apartment_owner_count(std::string_view h, std::string_view a, Id exclude)
+{
+    // В старых записях могли сохраниться начальные нули; не считаем их отдельным адресом.
+    return n(one("SELECT COUNT(*) AS cnt FROM owners WHERE house=? AND ltrim(apartment,'0')=? "
+                 "AND revoked=0 AND user_id<>?", {h, a, exclude}), "cnt");
+}
+
+Id Store::apartment_owner_limit(std::string_view h, std::string_view a)
+{
+    return n(one("SELECT owner_limit FROM apartment_owner_limits WHERE house=? AND apartment=?", {h, a}), "owner_limit");
+}
+
+void Store::set_apartment_owner_limit(Id actor, std::string_view h, std::string_view a, Id limit)
+{
+    Tx tx(*this);
+    if (limit <= 0 || limit < apartment_owner_count(h, a))
+        throw RuleError("Число собственников не может быть меньше количества неотозванных записей. Проверьте реестр.");
+    execute("INSERT INTO apartment_owner_limits(house,apartment,owner_limit) VALUES(?,?,?) "
+            "ON CONFLICT(house,apartment) DO UPDATE SET owner_limit=excluded.owner_limit", {h, a, limit});
+    audit(actor, "apartment_owner_limit", 0, std::string(h) + "/" + std::string(a) + " " + std::to_string(limit));
+    tx.commit();
+}
+
 void Store::verify(Id actor, Id uid, std::string_view h, std::string_view a, std::string_view method,
-                   std::string_view doc)
+                   std::string_view doc, bool require_limit)
 {
     if (method != "personal" && method != "online")
     {
@@ -492,6 +522,11 @@ void Store::verify(Id actor, Id uid, std::string_view h, std::string_view a, std
     {
         throw RuleError("Бот или заблокированный аккаунт не может быть собственником.");
     }
+    const auto limit = apartment_owner_limit(h, a);
+    if (!limit && require_limit)
+        throw RuleError("Сначала укажите число собственников квартиры по документам.");
+    if (limit && apartment_owner_count(h, a, uid) >= limit)
+        throw RuleError("Достигнут лимит собственников квартиры. Проверьте документы и реестр.");
     consent(uid);
     execute("INSERT INTO owners VALUES (?,?,?,?,?,?,?,?,0) ON CONFLICT(user_id) DO UPDATE SET "
             "house=excluded.house,apartment=excluded.apartment,method=excluded.method,doc_date=excluded.doc_"

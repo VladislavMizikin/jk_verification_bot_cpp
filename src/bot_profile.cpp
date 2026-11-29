@@ -29,7 +29,7 @@ std::string field_title(std::string_view field)
     if (field == "name") return "ФИО";
     if (field == "phone") return "телефон";
     if (field == "birthday") return "день рождения";
-    if (field == "address") return "адрес из основания допуска";
+    if (field == "address") return "адрес";
     throw RuleError("Неизвестное поле профиля.");
 }
 
@@ -114,7 +114,7 @@ void Bot::profile_menu(Id uid)
         {
             bool shared = exists(get(p, std::string("share_") + field + "_at"));
             if (std::string_view(field) == "address" && !shared && !has_address) continue;
-            rows.push_back(row(button(std::string(shared ? "Скрыть " : "Разрешить показ: ") + field_title(field),
+            rows.push_back(row(button(std::string(shared ? "Запретить показывать: " : "Разрешить показывать: ") + field_title(field),
                               std::string(shared ? "profile_hide:" : "profile_share:") + nonce + ":" + field)));
         }
         rows.push_back(row(button("Настроить поздравления", "profile_birthday:" + nonce)));
@@ -163,22 +163,29 @@ void Bot::directory_menu(Id uid)
     auto state = step_state("directory_home");
     auto nonce = text(state, "nonce");
     s_.flow(uid, state);
-    A rows;
+    A rows{row(button("Все жители", "directory_all:" + nonce))};
     for (const auto& kv : cfg_.houses)
         rows.push_back(row(button(str(kv.value()), "directory_house:" + nonce + ":" + std::string(kv.key()))));
     rows.push_back(row(button("Поиск по имени", "directory_name:" + nonce)));
     rows.push_back(row(button("Поиск по квартире", "directory_apartment:" + nonce)));
     rows.push_back(row(button("Главное меню", "menu")));
     send(uid, std::string(test_warning) + "Контактная книга соседей\nПоказываются только добровольно разрешённые сведения. "
+         "Поиск по корпусу и квартире выполняется только среди открытых адресов. "
+         "Карточки без открытого адреса находятся в конце списка «Все жители». "
          "Карточки могут принадлежать и жителям, вышедшим из чата. Используйте контакты только для общения между соседями.", rows);
 }
 
-void Bot::directory_results(Id uid, std::string_view h, std::string_view a, std::string_view name)
+void Bot::directory_results(Id uid, std::string_view h, std::string_view a, std::string_view name, Id page)
 {
     require_directory(uid);
-    auto found = s_.directory_search(h, a, name);
+    auto found = s_.directory_page(h, a, name, page);
     auto state = step_state("directory_results");
     const auto nonce = text(state, "nonce");
+    state["house"] = h;
+    state["apartment"] = a;
+    state["name_search"] = !name.empty();
+    navigation_[uid].directory_name = std::string(name);
+    state["page"] = page;
     s_.flow(uid, state);
     A rows;
     for (std::size_t i = 0; i < found.size() && i < 10; ++i)
@@ -186,13 +193,18 @@ void Bot::directory_results(Id uid, std::string_view h, std::string_view a, std:
         const auto& p = found[i];
         auto title = text(p, "name");
         if (!text(p, "house").empty()) title += (title.empty() ? "" : " — ") + place(p);
+        if (n(p, "user_id") == uid) title += " (Вы)";
         rows.push_back(row(button(title, "directory_card:" + nonce + ":" + std::to_string(n(p, "user_id")))));
     }
+    if (page > 0) rows.push_back(row(button("Предыдущая страница", "directory_page:" + nonce + ":" + std::to_string(page - 1))));
+    if (found.size() > 10) rows.push_back(row(button("Следующая страница", "directory_page:" + nonce + ":" + std::to_string(page + 1))));
     rows.push_back(row(button("Назад", "directory_open")));
     rows.push_back(row(button("Главное меню", "menu")));
-    send(uid, found.empty() ? "Нет карточек с разрешёнными данными по запросу." :
-              found.size() > 10 ? "Показаны первые 10 совпадений. Уточните имя или квартиру." :
-                                  "Выберите контактную карточку:", rows);
+    std::string msg = h.empty() && name.empty() ? "Все жители (контактная книга)" : "Результаты поиска";
+    if (!h.empty()) msg += " — " + house(h) + (a.empty() ? "" : ", кв. " + std::string(a));
+    msg += "\nСтраница " + std::to_string(page + 1) + "\n";
+    msg += found.empty() ? "Нет карточек с разрешёнными данными по запросу." : "Выберите контактную карточку:";
+    send(uid, msg, rows);
 }
 
 void Bot::directory_detail(Id uid, Id target)
@@ -200,13 +212,22 @@ void Bot::directory_detail(Id uid, Id target)
     require_directory(uid);
     auto p = s_.directory_card(target);
     if (!exists(p)) throw RuleError("Карточка скрыта, удалена или срок согласия истёк.");
-    s_.flow(uid, O{{"step", "directory_card"}, {"target", target}});
-    std::string msg = "Контактная карточка\n";
+    // При возврате формируем ту же страницу заново, не восстанавливая старые персональные данные.
+    auto state = s_.flow(uid).as_object();
+    state["step"] = "directory_card";
+    state["target"] = target;
+    const auto nonce = random_hex(8);
+    state["nonce"] = nonce;
+    s_.flow(uid, state);
+    std::string msg = uid == target ? "Ваша контактная карточка\n" : "Контактная карточка\n";
     if (!text(p, "name").empty()) msg += text(p, "name") + "\n";
-    if (!text(p, "house").empty()) msg += "Адрес из основания допуска: " + place(p) + "\n";
+    if (!text(p, "house").empty()) msg += "Адрес: " + place(p) + "\n";
     if (!text(p, "phone").empty()) msg += "Телефон: " + text(p, "phone") + "\n";
-    send(uid, msg, {row(link("Открыть профиль Telegram", "tg://user?id=" + std::to_string(target))),
-                    row(button("Назад", "directory_open")), row(button("Главное меню", "menu"))});
+    A rows;
+    if (uid != target) rows.push_back(row(link("Открыть профиль Telegram", "tg://user?id=" + std::to_string(target))));
+    rows.push_back(row(button("Назад", "directory_return:" + nonce)));
+    rows.push_back(row(button("Главное меню", "menu")));
+    send(uid, msg, rows);
 }
 
 bool Bot::profile_callback(Id uid, const std::vector<std::string>& a)
@@ -217,7 +238,7 @@ bool Bot::profile_callback(Id uid, const std::vector<std::string>& a)
     screen_.private_data = true;
     if (cmd == "profile_open") { profile_menu(uid); return true; }
     if (cmd == "privacy_open") { privacy_menu(uid); return true; }
-    if (cmd == "directory_open") { directory_menu(uid); return true; }
+    if (cmd == "directory_open") { navigation_[uid].directory_name.clear(); directory_menu(uid); return true; }
     const auto f = s_.flow(uid);
     const auto step = text(f, "step");
     if (a.size() < 2 || a[1].empty() || a[1] != text(f, "nonce"))
@@ -226,7 +247,18 @@ bool Bot::profile_callback(Id uid, const std::vector<std::string>& a)
     {
         // Проверка выполняется даже для поиска и перехода к карточке из текущего результата.
         require_directory(uid);
-        if (cmd == "directory_house" && step == "directory_home" && a.size() == 3)
+        if (cmd == "directory_all" && step == "directory_home" && a.size() == 2)
+            directory_results(uid, "", "", "");
+        else if ((cmd == "directory_page" && step == "directory_results" && a.size() == 3) ||
+                 (cmd == "directory_return" && step == "directory_card" && a.size() == 2))
+        {
+            const auto name = navigation_[uid].directory_name;
+            if (b(f, "name_search") && name.empty())
+                throw RuleError("Откройте поиск по имени заново.");
+            directory_results(uid, text(f, "house"), text(f, "apartment"), name,
+                              cmd == "directory_page" ? integer(a[2], 0, 100000) : n(f, "page"));
+        }
+        else if (cmd == "directory_house" && step == "directory_home" && a.size() == 3)
         {
             house(a[2]);
             directory_results(uid, a[2], "", "");
@@ -324,7 +356,7 @@ bool Bot::profile_callback(Id uid, const std::vector<std::string>& a)
             else if (a[2] == "address")
             {
                 auto address = s_.profile_address(uid);
-                if (!exists(address)) throw RuleError("Нет действующего адреса из основания допуска.");
+                if (!exists(address)) throw RuleError("Нет подтверждённого адреса.");
                 next["house"] = text(address, "house");
                 next["apartment"] = text(address, "apartment");
                 value = place(address);
@@ -404,7 +436,7 @@ bool Bot::profile_message(Id uid, const J& message, const std::string& value)
         else
         {
             if (value.empty() || utf8_length(value) > 16) throw RuleError("Укажите номер квартиры.");
-            directory_results(uid, text(f, "house"), value, "");
+            directory_results(uid, text(f, "house"), cfg_.checked_apartment(text(f, "house"), value), "");
         }
         return true;
     }

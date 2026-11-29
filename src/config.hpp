@@ -12,6 +12,8 @@
 
 #pragma once
 #include "util.hpp"
+#include <map>
+#include <optional>
 
 namespace jk
 {
@@ -24,6 +26,17 @@ struct Config
     std::string owner_username, policy_url;
     /// @brief Справочник: стабильный ключ дома → отображаемое наименование.
     O houses;
+    /// @brief Справочные количества квартир; сами по себе не доказывают диапазон номеров.
+    std::map<std::string, Id> apartment_counts;
+    /// @brief Проверенный каталог: дом → канонический номер квартиры → этаж.
+    /// Пустой каталог дома означает, что фактический перечень ещё не задан.
+    std::map<std::string, std::map<std::string, Id>> apartments;
+    /// @brief Признак наличия полного перечня квартир указанного дома.
+    bool has_apartments(std::string_view house) const;
+    /// @brief Проверить и нормализовать номер; при полном каталоге проверить существование квартиры.
+    std::string checked_apartment(std::string_view house, std::string value) const;
+    /// @brief Этаж по каталогу; nullopt при неизвестном адресе.
+    std::optional<Id> apartment_floor(std::string_view house, std::string_view apartment) const;
     /// @brief Абсолютный каталог реестра и блокировки экземпляра.
     std::filesystem::path data_dir;
     /// @brief Период обслуживания в секундах; при чтении ограничивается диапазоном 10–300.

@@ -109,6 +109,42 @@ Socks5Auth load_socks5_auth(const std::filesystem::path& file, const std::string
     return auth;
 }
 
+bool Config::has_apartments(std::string_view house) const
+{
+    const auto it = apartments.find(std::string(house));
+    return it != apartments.end() && !it->second.empty();
+}
+
+std::optional<Id> Config::apartment_floor(std::string_view house, std::string_view apartment) const
+{
+    const auto it = apartments.find(std::string(house));
+    if (it == apartments.end()) return std::nullopt;
+    const auto floor = it->second.find(std::string(apartment));
+    return floor == it->second.end() ? std::nullopt : std::optional<Id>(floor->second);
+}
+
+std::string Config::checked_apartment(std::string_view house, std::string a) const
+{
+    if (!houses.if_contains(house)) throw RuleError("Выберите дом из списка.");
+    a = trim(a);
+    // Разрешены только номер и буквенный индекс квартиры, не произвольные персональные данные.
+    static const std::string letters =
+        "(?:[A-Za-z]|А|Б|В|Г|Д|Е|Ё|Ж|З|И|Й|К|Л|М|Н|О|П|Р|С|Т|У|Ф|Х|Ц|Ч|Ш|Щ|Ъ|Ы|Ь|Э|Ю|Я|а|б|в|г|д|е|ё|ж|з|и|й|"
+        "к|л|м|н|о|п|р|с|т|у|ф|х|ц|ч|ш|щ|ъ|ы|ь|э|ю|я)";
+    static const std::regex pattern("[0-9]{1,5}" + letters + "?(?:[-/][0-9]{1,4}" + letters + "?)?");
+    if (!std::regex_match(a, pattern))
+    {
+        throw RuleError("Введите номер квартиры, например 137 или 137А.");
+    }
+    // Начальные нули не создают отдельную квартиру и не обходят ограничение числа собственников.
+    const auto digits = a.find_first_not_of("0123456789");
+    const auto number = integer(a.substr(0, digits), 1, 99999);
+    a = std::to_string(number) + (digits == a.npos ? "" : a.substr(digits));
+    if (has_apartments(house) && !apartment_floor(house, a))
+        throw RuleError("Такой квартиры нет в справочнике выбранного корпуса.");
+    return a;
+}
+
 Config load_config(const std::filesystem::path& file)
 {
     auto j = json::parse(read_text(file));
@@ -130,6 +166,47 @@ Config load_config(const std::filesystem::path& file)
         if (!std::regex_match(std::string(kv.key()), std::regex("[A-Za-z0-9_-]{1,16}")) ||
             !kv.value().is_string() || str(kv.value()).empty() || utf8_length(str(kv.value())) > 50)
             throw RuleError("Некорректное описание дома.");
+    // Справочные количества и адресный перечень задаются независимо: количество не порождает номера.
+    if (const auto* counts = j.as_object().if_contains("apartment_counts"))
+    {
+        if (!counts->is_object()) throw RuleError("apartment_counts: ожидается объект корпус → количество.");
+        for (const auto& kv : counts->as_object())
+        {
+            if (!c.houses.if_contains(kv.key()) || !kv.value().is_int64() || num(kv.value()) <= 0 || num(kv.value()) > 99999)
+                throw RuleError("apartment_counts: неизвестный корпус или недопустимое количество.");
+            c.apartment_counts.emplace(std::string(kv.key()), num(kv.value()));
+        }
+    }
+    if (const auto* catalog = j.as_object().if_contains("apartments"))
+    {
+        if (!catalog->is_object()) throw RuleError("apartments: ожидается объект корпус → этаж → номера квартир.");
+        for (const auto& h : catalog->as_object())
+        {
+            const auto key = std::string(h.key());
+            if (!c.houses.if_contains(key) || !h.value().is_object())
+                throw RuleError("apartments: неизвестный корпус или неверное описание этажей.");
+            auto& numbers = c.apartments[key];
+            for (const auto& level : h.value().as_object())
+            {
+                Id floor{};
+                try { floor = integer(level.key(), -999, 999); }
+                catch (const RuleError&) { throw RuleError("apartments: неверный номер этажа."); }
+                if (std::to_string(floor) != level.key() || !level.value().is_array())
+                    throw RuleError("apartments: этаж должен содержать массив номеров квартир.");
+                for (const auto& number : level.value().as_array())
+                {
+                    if (!number.is_int64() || num(number) < 1 || num(number) > 99999)
+                        throw RuleError("apartments: номер квартиры должен быть положительным целым числом до 99999.");
+                    if (!numbers.emplace(std::to_string(num(number)), floor).second)
+                        throw RuleError("apartments: повтор номера квартиры в одном корпусе.");
+                }
+            }
+            const auto count = c.apartment_counts.find(key);
+            // Все пустые этажи — заготовка. Частично заполненный корпус с известным количеством не принимаем.
+            if (!numbers.empty() && count != c.apartment_counts.end() && Id(numbers.size()) != count->second)
+                throw RuleError("apartments: число квартир корпуса не совпадает с apartment_counts.");
+        }
+    }
     c.owner_username = text(j, "owner_username");
     if (c.owner_username.starts_with('@'))
         c.owner_username.erase(0, 1);

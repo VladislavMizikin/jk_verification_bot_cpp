@@ -176,30 +176,71 @@ A Store::expire_profiles()
     return expired;
 }
 
+namespace
+{
+// Выдача разрешённого адреса требует совпадения с собственной действующей верификацией
+// даже до очередного обслуживания. Публикация имени и телефона не зависит от выхода из группы.
+constexpr auto directory_cte = R"SQL(
+WITH visible AS (
+    SELECT d.user_id,d.name,d.phone,
+        CASE WHEN o.user_id IS NOT NULL THEN d.house ELSE '' END AS house,
+        CASE WHEN o.user_id IS NOT NULL THEN d.apartment ELSE '' END AS apartment
+    FROM neighbor_directory d JOIN neighbor_profiles p ON p.user_id=d.user_id
+    JOIN users u ON u.id=d.user_id
+    LEFT JOIN owners o ON o.user_id=d.user_id AND o.house=d.house AND o.apartment=d.apartment
+        AND o.revoked=0 AND o.expires>? AND u.blocked=0 AND u.is_bot=0 AND u.consent_at IS NOT NULL
+    WHERE d.expires>? AND p.consent_version=?
+)
+)SQL";
+}
+
 J Store::directory_card(Id uid)
 {
-    return one("SELECT d.user_id,d.name,d.phone,d.house,d.apartment FROM neighbor_directory d "
-               "JOIN neighbor_profiles p ON p.user_id=d.user_id WHERE d.user_id=? AND d.expires>? AND p.consent_version=?",
-               {uid, time(), PROFILE_CONSENT_VERSION});
+    const std::string sql = std::string(directory_cte) +
+        "SELECT user_id,name,phone,house,apartment FROM visible WHERE user_id=? AND (name<>'' OR house<>'')";
+    return one(sql.c_str(), {time(), time(), PROFILE_CONSENT_VERSION, uid});
 }
 
 A Store::directory_search(std::string_view house, std::string_view apartment, std::string_view name)
 {
-    // Пустой запрос не является способом выгрузить весь справочник.
     if (house.empty() && name.empty()) throw RuleError("Уточните дом или имя соседа.");
+    return directory_page(house, apartment, name, 0);
+}
+
+A Store::directory_page(std::string_view house, std::string_view apartment, std::string_view name, Id page)
+{
+    if (page < 0 || page > 100000) throw RuleError("Недопустимая страница справочника.");
     const auto needle = fold(std::string(name));
+    // Порядок вычисляется только из доступных для выдачи полей; скрытый адрес не влияет на сортировку.
+    const std::string sql = std::string(directory_cte) +
+        "SELECT user_id,name,house,apartment FROM visible WHERE (name<>'' OR house<>'') "
+        "AND (?='' OR house=?) AND (?='' OR ltrim(apartment,'0')=?) "
+        "ORDER BY house='',CAST(house AS INTEGER),house,CAST(apartment AS INTEGER),apartment,name,user_id";
+    auto rows = all(sql.c_str(), {time(), time(), PROFILE_CONSENT_VERSION, house, house, apartment, apartment});
     A out;
-    auto rows = all("SELECT d.user_id,d.name,d.house,d.apartment FROM neighbor_directory d "
-                    "JOIN neighbor_profiles p ON p.user_id=d.user_id WHERE d.expires>? AND p.consent_version=? "
-                    "AND (?='' OR d.house=?) AND (?='' OR d.apartment=?) ORDER BY d.name,d.user_id",
-                    {time(), PROFILE_CONSENT_VERSION, house, house, apartment, apartment});
-    for (const auto& row : rows)
+    auto skip = page * 10;
+    for (const auto& record : rows)
     {
-        if (!needle.empty() && fold(text(row, "name")).find(needle) == std::string::npos) continue;
-        out.push_back(row);
+        if (!needle.empty() && fold(text(record, "name")).find(needle) == std::string::npos) continue;
+        if (skip > 0) { --skip; continue; }
+        out.push_back(record);
         if (out.size() == 11) break;
     }
     return out;
+}
+
+A Store::clear_stale_profile_addresses()
+{
+    Tx tx(*this);
+    auto stale = all("SELECT p.user_id FROM neighbor_profiles p WHERE p.share_address_at IS NOT NULL AND NOT EXISTS ("
+                     "SELECT 1 FROM owners o JOIN users u ON u.id=o.user_id WHERE o.user_id=p.user_id "
+                     "AND o.house=p.house AND o.apartment=p.apartment AND o.revoked=0 AND o.expires>? "
+                     "AND u.blocked=0 AND u.is_bot=0 AND u.consent_at IS NOT NULL)", {time()});
+    for (const auto& record : stale)
+        execute("UPDATE neighbor_profiles SET share_address_at=NULL,house='',apartment='' WHERE user_id=?",
+                {n(record, "user_id")});
+    tx.commit();
+    return stale;
 }
 
 A Store::birthday_candidates(std::string_view month_day, std::string_view day)
