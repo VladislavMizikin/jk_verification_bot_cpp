@@ -45,6 +45,8 @@ struct Config
     bool native_ca = false;
     /// @brief Только испытания дополнительных профилей, справочника и поздравлений на условных данных.
     bool neighbor_features_test_only = false;
+    /// @brief Разрешить экспериментальные HTML-виджеты Telegram; по умолчанию используется текст.
+    bool widgets_enabled = false;
     /// @brief Явный SOCKS5 с разрешением DNS на прокси; пустая строка сохраняет прежний режим.
     std::string socks5_proxy;
 };

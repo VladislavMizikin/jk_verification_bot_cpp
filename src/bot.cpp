@@ -160,6 +160,14 @@ Bot::Bot(Config cfg, Api& api, Store& store, J me)
     start_url_ = "https://t.me/" + text(me_, "username");
 }
 
+void Bot::ScreenText::append_bold(std::string_view value)
+{
+    if (value.empty()) return;
+    entities.push_back(O{{"type", "bold"}, {"offset", utf16_size(body)},
+                         {"length", utf16_size(value)}});
+    body += value;
+}
+
 O Bot::message_args(Id uid, ScreenText msg, A rows)
 {
     // Одинаковая фильтрация в меню, подтверждениях и фоновых уведомлениях.
@@ -467,14 +475,15 @@ void Bot::send(Id uid, ScreenText msg, A rows, Id invite, O reply)
     const bool reply_keyboard = exists(get(get(args, "reply_markup"), "keyboard"));
     // Виджет имеет отдельный контракт Bot API. Полная текстовая подпись обязательна:
     // старый клиент Telegram может показать только её. Не обрезаем статистику ради виджета.
-    const bool widget = personal && !reply_keyboard && !invite && !widget_html.empty() &&
-        widget_html.size() <= 32768 && utf16_size(text(args, "text")) <= 1024 && !args.contains("entities");
+    const bool widget = cfg_.widgets_enabled && personal && !reply_keyboard && !invite && !widget_html.empty() &&
+        widget_html.size() <= 32768 && utf16_size(text(args, "text")) <= 1024;
     O widget_args;
     if (widget)
     {
         widget_args = {{"chat_id", uid}, {"html", std::move(widget_html)}, {"caption", args.at("text")},
                        {"allow_queries", false}, {"protect_content", true}};
         if (args.contains("reply_markup")) widget_args["reply_markup"] = args.at("reply_markup");
+        if (args.contains("entities")) widget_args["caption_entities"] = args.at("entities");
     }
     auto fingerprint = digest(json::serialize(widget ? widget_args : args));
     Id delivered = 0, removal = 0;

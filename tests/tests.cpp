@@ -254,9 +254,10 @@ struct FakeApi : Api
             if (m == "sendWidget")
             {
                 CHECK(chat > 0 && !text(args, "html").empty());
-                CHECK(!args.contains("text") && !args.contains("link_preview_options"));
+                CHECK(!args.contains("text") && !args.contains("link_preview_options") && !args.contains("entities"));
                 CHECK(!b(args, "allow_queries") && b(args, "protect_content"));
                 msg["caption"] = args.at("caption");
+                if (args.contains("caption_entities")) msg["caption_entities"] = args.at("caption_entities");
                 msg["widget"] = O{};
             }
             else msg["text"] = text(args, "text");
@@ -360,13 +361,14 @@ struct FakeApi : Api
 };
 
 /// @brief Создать конфигурацию из вымышленных идентификаторов и одного дома.
-Config test_config(bool profiles = false, bool catalog = false)
+Config test_config(bool profiles = false, bool catalog = false, bool widgets = false)
 {
     Config c;
     c.group = -100123;
     c.owner = 10;
     c.houses = {{"1", "Дом 1"}};
     c.neighbor_features_test_only = profiles;
+    c.widgets_enabled = widgets;
     if (catalog)
     {
         c.apartment_counts["1"] = 3;
@@ -389,8 +391,8 @@ struct Scenario
     FakeApi api;
     Bot bot;
 
-    explicit Scenario(bool profiles = false, bool catalog = false)
-        : bot(test_config(profiles, catalog), api, s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}})
+    explicit Scenario(bool profiles = false, bool catalog = false, bool widgets = false)
+        : bot(test_config(profiles, catalog, widgets), api, s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}})
     {
         bot.validate_group();
         bot.import_ids("10\n20\n30\n40\n50\n");
@@ -2743,7 +2745,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
         x.s.accept(20, rid);
         x.s.confirm(40, rid);
         x.msg(10, "/status");
-        const auto status = text(x.api.last_message(10), "caption");
+        const auto status = text(x.api.last_message(10), "text");
         CHECK(status.find("Собственники: 2") != status.npos);
         CHECK(status.find("Допущены по рекомендации: 1") != status.npos);
         CHECK(status.find("Не верифицированы: 1") != status.npos);
@@ -2777,13 +2779,111 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
         x.press(10, "Назад");
         CHECK(text(x.api.last_message(10), "text").find("Страница 2 из 2") != std::string::npos);
         x.press(10, "Назад");
-        CHECK(text(x.api.last_message(10), "caption").starts_with("Состояние группы"));
+        CHECK(text(x.api.last_message(10), "text").starts_with("Состояние группы"));
+    });
+    // Отсутствие поля и явное false не разрешают экспериментальный метод; тип проверяется строго.
+    test("widgets_config_opt_in", []
+    {
+        const auto dir = std::filesystem::temp_directory_path() / ("jk_widgets_" + random_hex(6));
+        std::filesystem::create_directories(dir);
+        struct Clean { std::filesystem::path p; ~Clean() { std::error_code ec; std::filesystem::remove_all(p, ec); } } clean{dir};
+        const auto path = dir / "config.json";
+        O cfg{{"group_id", 0}, {"owner_id", 0}, {"houses", O{{"1", "Корпус 1"}}}};
+        const auto load = [&]
+        {
+            std::ofstream file(path, std::ios::binary);
+            file << json::serialize(cfg);
+            file.close();
+            return load_config(path);
+        };
+        CHECK(!Config{}.widgets_enabled);
+        CHECK(!load().widgets_enabled);
+        cfg["widgets_enabled"] = false;
+        CHECK(!load().widgets_enabled);
+        cfg["widgets_enabled"] = true;
+        CHECK(load().widgets_enabled);
+        for (const J& value : {J("true"), J(1), J(nullptr), J(O{}), J(A{})})
+        {
+            cfg["widgets_enabled"] = value;
+            rejected([&] { load(); });
+        }
+    });
+    // Текст по умолчанию: реальный отказ метода не может повлиять на доставку статистики.
+    test("status_text_default_and_entities", []
+    {
+        Scenario x;
+        Config cfg = test_config();
+        cfg.houses = {{"1", "Корпус 1"}, {"2", "Корпус 2 🏠"}};
+        cfg.apartment_counts = {{"1", 55}, {"2", 50}};
+        x.s.verify(10, 40, "1", "1", "personal");
+        x.s.verify(10, 60, "2", "1", "personal");
+        x.api.widget_error = 400;
+        Bot bot(cfg, x.api, x.s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}});
+        bot.dispatch(O{{"message", O{{"message_id", x.api.next_message++},
+            {"chat", O{{"id", 10}, {"type", "private"}}}, {"from", x.api.account(10)}, {"text", "/status"}}}});
+        const auto message = x.api.last_message(10);
+        const auto body = text(message, "text");
+        CHECK(x.api.count("sendWidget", 10) == 0);
+        CHECK(!exists(get(message, "widget")));
+        CHECK(body.find("2 из 105 (1,9%) — предварительно") != body.npos);
+        CHECK(body.find("Корпус 1: 1 из 55 (1,8%)") != body.npos);
+        CHECK(body.find("Корпус 2 🏠: 1 из 50 (2,0%)") != body.npos);
+        const auto entities = arr(get(message, "entities"));
+        const std::vector<std::string> expected{"Состояние группы", "Участники группы (по реестру)",
+            "Охват квартир (действующие собственники, включая вне группы)", "2 из 105 (1,9%)",
+            "1,8%", "2,0%", "Состояние контроля доступа"};
+        CHECK(entities.size() == expected.size());
+        std::size_t cursor = 0;
+        for (std::size_t i = 0; i < expected.size(); ++i)
+        {
+            const auto at = body.find(expected[i], cursor);
+            CHECK(at != body.npos);
+            const auto prefix = body.substr(0, at);
+            // Кириллица занимает одну кодовую единицу UTF-16, тестовый эмодзи — две.
+            const auto offset = utf8_length(prefix) + (prefix.find("🏠") != prefix.npos ? 1 : 0);
+            CHECK(text(entities[i], "type") == "bold");
+            CHECK(n(entities[i], "offset") == Id(offset));
+            CHECK(n(entities[i], "length") == Id(utf8_length(expected[i])));
+            cursor = at + expected[i].size();
+        }
+        CHECK(exists(x.api.find_button(10, "Все жители")));
+    });
+    // Не выводим проценты для неизвестного количества и при превышении справочного числа.
+    test("status_text_unknown_and_inconsistent_coverage", []
+    {
+        Scenario x;
+        Config cfg = test_config();
+        cfg.houses = {{"1", "Корпус 1"}, {"2", "Корпус 2"}, {"3", "Корпус 3"}};
+        cfg.apartment_counts = {{"1", 1}, {"2", 50}};
+        x.s.verify(10, 40, "1", "1", "personal");
+        x.s.verify(10, 50, "1", "2", "personal");
+        x.s.verify(10, 60, "2", "1", "personal");
+        const auto status = [&]
+        {
+            Bot bot(cfg, x.api, x.s, O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}});
+            bot.dispatch(O{{"message", O{{"message_id", x.api.next_message++},
+                {"chat", O{{"id", 10}, {"type", "private"}}}, {"from", x.api.account(10)}, {"text", "/status"}}}});
+            return text(x.api.last_message(10), "text");
+        };
+        auto body = status();
+        CHECK(body.find("3 из неизвестно — предварительно") != body.npos);
+        CHECK(body.find("Корпус 1: 2 из 1 (перечень не заполнен)") != body.npos);
+        CHECK(body.find("Корпус 2: 1 из 50 (2,0%)") != body.npos);
+        CHECK(body.find("Корпус 3: 0 из неизвестно (перечень не заполнен)") != body.npos);
+        CHECK(body.find("Число учтённых адресов превышает справочное количество. Требуется сверка.") != body.npos);
+        CHECK(body.find("Квартир без подтверждённых собственников") == body.npos);
+        cfg.apartment_counts["3"] = 55;
+        body = status();
+        CHECK(body.find("3 из 106 — предварительно") != body.npos);
+        CHECK(body.find("Корпус 3: 0 из 55 (0,0%)") != body.npos);
+        CHECK(body.find("Квартир без подтверждённых собственников") == body.npos);
+        CHECK(x.api.count("sendWidget", 10) == 0);
     });
     // График и резервная подпись вычисляются из одного снимка. Переходы из медиа
     // используют обычные кнопки и не пытаются редактировать виджет как текст.
     test("status_widget_navigation_and_caption", []
     {
-        Scenario x(false, true);
+        Scenario x(false, true, true);
         x.s.verify(10, 40, "1", "2", "personal");
         x.msg(10, "/start");
         x.press(10, "Администрирование");
@@ -2793,6 +2893,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
         CHECK(text(message, "text").empty());
         CHECK(text(message, "caption").find("1 из 3 (33,3%)") != std::string::npos);
         CHECK(text(message, "caption").find("□") == std::string::npos);
+        CHECK(!arr(get(message, "caption_entities")).empty());
         auto call = std::find_if(x.api.calls.rbegin(), x.api.calls.rend(), [](const auto& c) { return c.first == "sendWidget"; });
         CHECK(call != x.api.calls.rend());
         const auto html = text(call->second, "html");
@@ -2818,7 +2919,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
     // В имени корпуса проверяем экранирование HTML; при слишком длинной подписи — полный текст.
     test("status_widget_five_houses_and_caption_limit", []
     {
-        Config cfg = test_config();
+        Config cfg = test_config(false, false, true);
         cfg.houses = {{"1", "Корпус 1"}, {"2", "Корпус 2"}, {"3", "Корпус 3"},
                       {"4", "Корпус 4"}, {"5", "Корпус 5"}};
         cfg.apartment_counts = {{"1", 55}, {"2", 50}, {"3", 55}, {"4", 51}, {"5", 51}};
@@ -2864,7 +2965,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
     // При окончательном отказе метода остаётся полный текст и рабочая навигация.
     test("status_widget_definitive_fallback", []
     {
-        Scenario x(false, true);
+        Scenario x(false, true, true);
         for (int code : {400, 404})
         {
             x.api.widget_error = code;
@@ -2872,6 +2973,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
             const auto message = x.api.last_message(10);
             CHECK(!exists(get(message, "widget")));
             CHECK(text(message, "text").find("0 из 3 (0,0%)") != std::string::npos);
+            CHECK(!arr(get(message, "entities")).empty());
             CHECK(text(message, "text").find("□") == std::string::npos);
             CHECK(x.api.messages[10].size() == 1);
             x.press(10, "Главное меню");
@@ -2881,7 +2983,7 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
     // Ограничение частоты и неопределённый сетевой отказ не приводят к повторной доставке статистики.
     test("status_widget_no_fallback_after_uncertain_error", []
     {
-        Scenario x(false, true);
+        Scenario x(false, true, true);
         x.msg(10, "/start");
         const auto previous = n(x.s.user(10), "screen_message");
         const auto sent = x.api.count("sendMessage", 10);
@@ -2901,11 +3003,12 @@ INSERT INTO audit(at,actor,action,subject,details) VALUES(1,99,'test',1,'');
     // После перезапуска виджет по-прежнему принадлежит существующей очереди очистки.
     test("status_widget_restart_cleanup", []
     {
-        Scenario x(false, true);
+        Scenario x(false, true, true);
         x.msg(10, "/status");
         const auto message = x.api.last_message(10);
         const auto previous = n(message, "message_id");
         const auto edited = x.api.count("editMessageText", 10);
+        // После выключения виджетов ранее доставленный виджет также должен удаляться.
         Bot restarted(test_config(false, true), x.api, x.s,
                       O{{"id", 30}, {"username", "test_bot"}, {"is_bot", true}});
         restarted.dispatch(O{{"callback_query", O{{"id", "q"}, {"from", x.api.account(10)},

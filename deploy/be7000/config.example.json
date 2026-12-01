@@ -13,6 +13,7 @@
   "policy_url": "",
   "tick_seconds": 30,
   "native_ca": false,
+  "widgets_enabled": false,
   "socks5_proxy": "socks5h://localhost/socket/socks5.sock",
   "apartment_counts": {
     "1": 55,

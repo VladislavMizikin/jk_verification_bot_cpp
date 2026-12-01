@@ -57,17 +57,21 @@ std::string coverage_width(Id count, Id total)
     return std::to_string(thousandths / 1000) + "." + fraction + "%";
 }
 
+/// @brief Единый процент охвата для текста и виджета; пустая строка при неизвестном или противоречивом количестве.
+std::string coverage_percent(Id count, Id total)
+{
+    if (total <= 0 || count < 0 || count > total) return {};
+    const auto tenths = (count * 1000 + total / 2) / total;
+    return std::to_string(tenths / 10) + "," + std::to_string(tenths % 10) + "%";
+}
+
 /// @brief Шкала охвата без округления до целых сегментов; неизвестное или противоречивое значение не рисуем.
 std::string coverage_row(std::string_view title, Id count, Id total)
 {
     const auto s = [](Id value) { return std::to_string(value); };
     const bool valid = total > 0 && count >= 0 && count <= total;
     std::string label = s(count) + " / " + (total > 0 ? s(total) : "?");
-    if (valid)
-    {
-        const auto tenths = (count * 1000 + total / 2) / total;
-        label += " · " + s(tenths / 10) + "," + s(tenths % 10) + "%";
-    }
+    if (valid) label += " · " + coverage_percent(count, total);
     std::string out = "<div class=\"coverage\"><div class=\"line\"><span class=\"name\">" + html_text(title) +
         "</span><span class=\"value\">" + label + "</span></div>";
     if (valid)
@@ -215,7 +219,12 @@ void Bot::admin_status(Id uid)
     }
     const auto pending = n(s_.one("SELECT COUNT(*) AS cnt FROM applications WHERE status='pending'"), "cnt");
     const auto s = [](Id value) { return std::to_string(value); };
-    std::string msg = "Состояние группы\n\nУчастники группы (по реестру)\nВсего участников Telegram: " + s(actual) +
+    ScreenText display("");
+    auto& msg = display.body;
+    display.append_bold("Состояние группы");
+    msg += "\n\n";
+    display.append_bold("Участники группы (по реестру)");
+    msg += "\nВсего участников Telegram: " + s(actual) +
         "\nУчтено в реестре: " + s(local) + "\nСобственники: " + s(owners) +
         "\nДопущены по рекомендации: " + s(recommended) + "\nНе верифицированы: " + s(unverified) +
         "\nБоты: " + s(bots) + "\nПодтверждены: " + s(owners + recommended) +
@@ -223,8 +232,17 @@ void Bot::admin_status(Id uid)
         "\nСобственники вне группы: " + s(outside) + "\nЧленство собственников неизвестно: " + s(unknown) +
         "\nСрок собственников истекает в ближайшие 30 суток: " + s(expiring) +
         "\nЗаблокированы (весь реестр): " + s(blocked);
-    msg += "\n\nОхват квартир (действующие собственники, включая вне группы)";
-    std::string detail, graph;
+    msg += "\n\n";
+    display.append_bold("Охват квартир (действующие собственники, включая вне группы)");
+    const bool use_widget = cfg_.widgets_enabled && cfg_.houses.size() <= 6;
+    struct HouseCoverage
+    {
+        std::string title;
+        Id count, total;
+        bool catalog;
+    };
+    std::vector<HouseCoverage> detail;
+    std::string graph;
     Id covered_total = 0, apartment_total = 0;
     bool known_total = true, complete = true, inconsistent = false;
     for (const auto& h : cfg_.houses)
@@ -240,31 +258,41 @@ void Bot::admin_status(Id uid)
         inconsistent |= total > 0 && count > total;
         covered_total += count;
         apartment_total += total;
-        detail += "\n" + str(h.value()) + ": " + s(count) + " из " + (total ? s(total) : "неизвестно");
-        if (!catalog) detail += " (перечень не заполнен)";
-        graph += coverage_row(str(h.value()), count, total);
+        detail.push_back({str(h.value()), count, total, catalog});
     }
-    msg += "\n" + s(covered_total) + " из " + (known_total ? s(apartment_total) : "неизвестно");
+    msg += "\n";
+    auto total_label = s(covered_total) + " из " + (known_total ? s(apartment_total) : "неизвестно");
     if (known_total && !inconsistent)
-    {
-        const auto tenths = (covered_total * 1000 + apartment_total / 2) / apartment_total;
-        msg += " (" + s(tenths / 10) + "," + s(tenths % 10) + "%)";
-    }
+        total_label += " (" + coverage_percent(covered_total, apartment_total) + ")";
+    display.append_bold(total_label);
     if (!complete) msg += " — предварительно";
     if (known_total && !inconsistent) msg += "\nКвартир без подтверждённых собственников: " + s(apartment_total - covered_total);
-    msg += detail;
+    for (const auto& h : detail)
+    {
+        msg += "\n" + h.title + ": " + s(h.count) + " из " + (h.total ? s(h.total) : "неизвестно");
+        const auto percent = coverage_percent(h.count, h.total);
+        if (!percent.empty())
+        {
+            msg += " (";
+            display.append_bold(percent);
+            msg += ")";
+        }
+        if (!h.catalog) msg += " (перечень не заполнен)";
+        if (use_widget) graph += coverage_row(h.title, h.count, h.total);
+    }
     if (invalid) msg += "\nЗаписей с некорректным адресом: " + s(invalid) + ". Требуется сверка.";
     if (inconsistent) msg += "\nЧисло учтённых адресов превышает справочное количество. Требуется сверка.";
-    msg += "\n\nСостояние контроля доступа\nАвтоисключение: " +
+    msg += "\n\n";
+    display.append_bold("Состояние контроля доступа");
+    msg += "\nАвтоисключение: " +
         std::string(s_.number("enforce") ? "включено" : "выключено") +
         "\nСрок первичной проверки: " + date_text(s_.number("primary_end")) +
         "\nУчтено участников: " + s(local) + " из " + s(actual) +
         "\nИмпорт проверенного состава: " + date_text(s_.number("snapshot_at"));
     if (local != actual) msg += "\nКоличество не совпадает. Требуется сверка состава.";
-    ScreenText display(std::move(msg));
     // Высота виджета Telegram ограничена 600 px, прокрутки внутри нет. Для большого ЖК
     // остаётся полный текстовый экран. В текущей конфигурации пять корпусов.
-    if (cfg_.houses.size() <= 6)
+    if (use_widget)
         display.widget_html = status_widget(actual, local, owners + recommended, bots, covered_total,
                                             known_total && !inconsistent ? apartment_total : 0, complete, graph,
                                             s_.number("enforce") != 0, s_.number("snapshot_at") > 0);

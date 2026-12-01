@@ -236,6 +236,12 @@ Config load_config(const std::filesystem::path& file)
             throw RuleError("neighbor_features_test_only должен иметь логический тип true или false.");
         c.neighbor_features_test_only = value->as_bool();
     }
+    if (const auto* value = j.as_object().if_contains("widgets_enabled"))
+    {
+        if (!value->is_bool())
+            throw RuleError("widgets_enabled должен иметь логический тип true или false.");
+        c.widgets_enabled = value->as_bool();
+    }
     if (const auto* value = j.as_object().if_contains("socks5_proxy"))
     {
         if (!value->is_string())

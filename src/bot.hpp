@@ -55,6 +55,8 @@ class Bot
         std::string widget_html;
         ScreenText(std::string value) : body(std::move(value)) {}
         ScreenText(const char* value) : body(value) {}
+        /// @brief Добавить выделенный фрагмент с учётом смещений UTF-16 Telegram.
+        void append_bold(std::string_view value);
     };
 
     /// @brief Маршрут возврата и идентификатор только активного навигационного экрана.
